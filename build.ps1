@@ -158,7 +158,10 @@ if ($Package) {
 
     Copy-Item -LiteralPath $outAsi -Destination (Join-Path $stage "local_radio.asi")
     Copy-Item -LiteralPath (Join-Path $root "installer\Install-Local-Radio.cmd") -Destination (Join-Path $stage "Install-Local-Radio.cmd")
-    Copy-Item -LiteralPath (Join-Path $root "README.md") -Destination (Join-Path $stage "README.md")
+    $readmeSrc = Join-Path $root "README.md"
+    if (Test-Path -LiteralPath $readmeSrc) {
+        Copy-Item -LiteralPath $readmeSrc -Destination (Join-Path $stage "README.md")
+    }
     Copy-Item -LiteralPath (Join-Path $root "LICENSE") -Destination (Join-Path $stage "LICENSE")
 
     $zipPath = Join-Path $releaseDir "GTA6-Local-Radio.zip"
