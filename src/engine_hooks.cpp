@@ -547,7 +547,7 @@ bool game_icons_are_loaded(uintptr_t image) {
         uint16_t sidx = rw(e + 6);
         if (sidx == 0) continue;
         uintptr_t s = slots + 16ULL * sidx;
-        if (rq(s) != 0 && std::min(rb(s + 0xC), rb(s + 0xE)) != 0) return true;
+        if (rq(s) != 0 && (std::min)(rb(s + 0xC), rb(s + 0xE)) != 0) return true;
     }
     return false;
 }
@@ -614,7 +614,10 @@ bool publish_station_icon(uintptr_t image, int idx) {
     using AllocFn = void(__stdcall*)(uintptr_t);
     reinterpret_cast<AllocFn>(image + FN_SLOT_ALLOC)(entry_page);
     uint16_t slot_idx = rw(entry_page + 6);
-    if (slot_idx == 0) return false;
+    if (slot_idx == 0) {
+        VirtualFree(reinterpret_cast<LPVOID>(entry_page), 0, MEM_RELEASE);
+        return false;
+    }
 
     uintptr_t s = slots + 16ULL * slot_idx;
     wq(s, tex);
