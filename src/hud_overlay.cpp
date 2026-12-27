@@ -735,7 +735,9 @@ HudOverlay::~HudOverlay() {
 
 void HudOverlay::start() {
     if (running_.exchange(true)) return;
-    wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!wake_event_) {
+        wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
     thread_ = std::thread([this]() { ui_thread_main(); });
 }
 
@@ -778,7 +780,12 @@ void HudOverlay::ui_thread_main() {
     wc.lpfnWndProc = overlay_wnd_proc;
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = kClassName;
-    RegisterClassExW(&wc);
+    const bool registered_class = (RegisterClassExW(&wc) != 0);
+    if (!registered_class && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        Logger::warn("hud: RegisterClassExW failed (err %lu); radio HUD overlay disabled", GetLastError());
+        GdiplusShutdown(gdip_token);
+        return;
+    }
 
     HWND hwnd = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
@@ -786,7 +793,8 @@ void HudOverlay::ui_thread_main() {
         0, 0, 1, 1, nullptr, nullptr, wc.hInstance, nullptr);
 
     if (!hwnd) {
-        Logger::write("hud: CreateWindowExW failed; radio HUD overlay disabled");
+        Logger::warn("hud: CreateWindowExW failed (err %lu); radio HUD overlay disabled", GetLastError());
+        if (registered_class) UnregisterClassW(kClassName, wc.hInstance);
         GdiplusShutdown(gdip_token);
         return;
     }
@@ -928,7 +936,7 @@ void HudOverlay::ui_thread_main() {
     }
 
     DestroyWindow(hwnd);
-    UnregisterClassW(kClassName, wc.hInstance);
+    if (registered_class) UnregisterClassW(kClassName, wc.hInstance);
     GdiplusShutdown(gdip_token);
 }
 
