@@ -54,6 +54,7 @@ public:
             seen_gen_ = want_gen;
             read_pos_.store(write_pos_.load(std::memory_order_acquire), std::memory_order_release);
             primed_ = false;
+            fade_pos_ = 0;
         }
 
         const uint32_t w = write_pos_.load(std::memory_order_acquire);
@@ -70,6 +71,7 @@ public:
                 return false;
             }
             primed_ = true;
+            fade_pos_ = 0;
         }
 
         if (avail < frames) {
@@ -77,19 +79,28 @@ public:
                 underruns_.fetch_add(1, std::memory_order_relaxed);
             }
             primed_ = false;
+            fade_pos_ = 0;
             std::memset(out_l, 0, frames * sizeof(float));
             std::memset(out_r, 0, frames * sizeof(float));
             std::memset(out_mono, 0, frames * sizeof(float));
             return false;
         }
 
+        // Click-free 256-frame (~5.3 ms @ 48 kHz) linear fade-in after flush or underrun
+        constexpr uint32_t kFadeInFrames = 256;
         const float safe_gain = (std::isfinite(gain) && gain >= 0.0f) ? gain : 0.0f;
         for (size_t i = 0; i < frames; ++i) {
+            float ramp = 1.0f;
+            if (fade_pos_ < kFadeInFrames) {
+                ramp = static_cast<float>(fade_pos_) / static_cast<float>(kFadeInFrames);
+                ++fade_pos_;
+            }
+            const float g = safe_gain * ramp;
             const size_t idx = ((r + i) & kMask) * 2;
             const float raw_l = buf_[idx];
             const float raw_r = buf_[idx + 1];
-            const float l = (std::isfinite(raw_l) ? raw_l : 0.0f) * safe_gain;
-            const float rr = (std::isfinite(raw_r) ? raw_r : 0.0f) * safe_gain;
+            const float l = (std::isfinite(raw_l) ? raw_l : 0.0f) * g;
+            const float rr = (std::isfinite(raw_r) ? raw_r : 0.0f) * g;
             out_l[i] = l;
             out_r[i] = rr;
             out_mono[i] = (l + rr) * 0.5f;
@@ -123,6 +134,7 @@ private:
     alignas(64) std::atomic<uint32_t> flush_gen_{0};
     std::atomic<uint64_t> underruns_{0};
     uint32_t seen_gen_{0};
+    uint32_t fade_pos_{0};
     bool primed_{false};
 };
 
