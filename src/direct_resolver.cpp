@@ -1593,6 +1593,16 @@ resolve_youtube_audio_urls_batch(const std::filesystem::path& ytdlp_exe,
         WinHandleGuard h_write(raw_write);
         SetHandleInformation(h_read.h, HANDLE_FLAG_INHERIT, 0);
 
+        HANDLE raw_err_read = nullptr;
+        HANDLE raw_err_write = nullptr;
+        if (!CreatePipe(&raw_err_read, &raw_err_write, &sa, 0)) {
+            set_err(out_err, "CreatePipe(stderr) failed");
+            return false;
+        }
+        WinHandleGuard h_err_read(raw_err_read);
+        WinHandleGuard h_err_write(raw_err_write);
+        SetHandleInformation(h_err_read.h, HANDLE_FLAG_INHERIT, 0);
+
         std::vector<std::wstring> args = {
             L"--no-playlist",
             L"--no-warnings",
@@ -1616,15 +1626,13 @@ resolve_youtube_audio_urls_batch(const std::filesystem::path& ytdlp_exe,
 
         WinHandleGuard h_nul_in(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                             &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-        WinHandleGuard h_nul_err(CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                             &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
 
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
         si.wShowWindow = SW_HIDE;
         si.hStdOutput = h_write.h;
-        si.hStdError = (h_nul_err.h != INVALID_HANDLE_VALUE) ? h_nul_err.h : nullptr;
+        si.hStdError = h_err_write.h;
         si.hStdInput = (h_nul_in.h != INVALID_HANDLE_VALUE) ? h_nul_in.h : nullptr;
         PROCESS_INFORMATION pi{};
 
@@ -1635,15 +1643,17 @@ resolve_youtube_audio_urls_batch(const std::filesystem::path& ytdlp_exe,
         }
 
         h_write.reset();
+        h_err_write.reset();
         h_nul_in.reset();
-        h_nul_err.reset();
         WinHandleGuard h_proc(pi.hProcess);
         WinHandleGuard h_thread(pi.hThread);
 
         static constexpr ULONGLONG kTimeoutMs = 90000;
         static constexpr size_t kMaxOutputBytes = 4 * 1024 * 1024;
+        static constexpr size_t kMaxStderrTail = 512;
         ULONGLONG start_tick = GetTickCount64();
         std::string stdout_data;
+        std::string stderr_tail;
         char buf[8192];
 
         auto drain_pipe = [&]() {
@@ -1656,6 +1666,17 @@ resolve_youtube_audio_urls_batch(const std::filesystem::path& ytdlp_exe,
                 if (stdout_data.size() < kMaxOutputBytes) {
                     size_t keep = std::min<size_t>(got, kMaxOutputBytes - stdout_data.size());
                     stdout_data.append(buf, keep);
+                }
+            }
+            for (;;) {
+                DWORD avail = 0;
+                if (!PeekNamedPipe(h_err_read.h, nullptr, 0, nullptr, &avail, nullptr) || avail == 0) break;
+                DWORD to_read = static_cast<DWORD>(std::min<size_t>(avail, sizeof(buf)));
+                DWORD got = 0;
+                if (!ReadFile(h_err_read.h, buf, to_read, &got, nullptr) || got == 0) break;
+                stderr_tail.append(buf, got);
+                if (stderr_tail.size() > kMaxStderrTail) {
+                    stderr_tail.erase(0, stderr_tail.size() - kMaxStderrTail);
                 }
             }
         };
@@ -1684,6 +1705,18 @@ resolve_youtube_audio_urls_batch(const std::filesystem::path& ytdlp_exe,
             }
         }
         if (aborted) return false;
+        DWORD batch_rc = 0;
+        GetExitCodeProcess(h_proc.h, &batch_rc);
+        if (batch_rc != 0 && !stderr_tail.empty()) {
+            std::string clean_err = trim(stderr_tail);
+            for (char& ch : clean_err) {
+                if (ch == '\r' || ch == '\n') ch = ' ';
+            }
+            if (!clean_err.empty()) {
+                Logger::warn("direct: yt-dlp batch stderr (rc=%lu): %s",
+                             static_cast<unsigned long>(batch_rc), clean_err.c_str());
+            }
+        }
 
         std::istringstream iss(stdout_data);
         std::string line;
@@ -1780,9 +1813,30 @@ bool download_youtube_audio_ytdlp(const std::filesystem::path& ytdlp_exe,
     auto run_attempt = [&](const std::vector<std::wstring>& extra_args,
                            const std::wstring& fmt_spec,
                            DWORD& out_exit_code,
-                           bool& out_terminated) -> bool {
+                           bool& out_terminated,
+                           std::string& out_stderr_tail) -> bool {
         out_exit_code = 1;
         out_terminated = false;
+        out_stderr_tail.clear();
+
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+
+        HANDLE raw_err_read = nullptr;
+        HANDLE raw_err_write = nullptr;
+        if (!CreatePipe(&raw_err_read, &raw_err_write, &sa, 0)) {
+            set_err(out_err, "CreatePipe(stderr) failed");
+            return false;
+        }
+        WinHandleGuard h_err_read(raw_err_read);
+        WinHandleGuard h_err_write(raw_err_write);
+        SetHandleInformation(h_err_read.h, HANDLE_FLAG_INHERIT, 0);
+
+        WinHandleGuard h_nul_in(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                            &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        WinHandleGuard h_nul_out(CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                             &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
 
         std::vector<std::wstring> args = {
             L"--no-playlist",
@@ -1804,26 +1858,52 @@ bool download_youtube_audio_ytdlp(const std::filesystem::path& ytdlp_exe,
 
         STARTUPINFOW si{};
         si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
         si.wShowWindow = SW_HIDE;
+        si.hStdInput = (h_nul_in.h != INVALID_HANDLE_VALUE) ? h_nul_in.h : nullptr;
+        si.hStdOutput = (h_nul_out.h != INVALID_HANDLE_VALUE) ? h_nul_out.h : nullptr;
+        si.hStdError = h_err_write.h;
         PROCESS_INFORMATION pi{};
 
         // Run strictly at IDLE_PRIORITY_CLASS so yt-dlp PyInstaller unpacks & downloads
         // never preempt GTA VI / runner render or audio threads.
-        if (!CreateProcessW(ytdlp_exe.c_str(), cmdline.data(), nullptr, nullptr, FALSE,
+        if (!CreateProcessW(ytdlp_exe.c_str(), cmdline.data(), nullptr, nullptr, TRUE,
                             CREATE_NO_WINDOW | IDLE_PRIORITY_CLASS, nullptr, nullptr, &si, &pi)) {
             set_err(out_err, "CreateProcessW failed for yt-dlp (err " + std::to_string(GetLastError()) + ")");
             return false;
         }
 
+        h_err_write.reset();
+        h_nul_in.reset();
+        h_nul_out.reset();
         WinHandleGuard h_proc(pi.hProcess);
         WinHandleGuard h_thread(pi.hThread);
+
+        static constexpr size_t kMaxStderrTail = 512;
+        char ebuf[1024];
+        auto drain_err = [&]() {
+            for (;;) {
+                DWORD avail = 0;
+                if (!PeekNamedPipe(h_err_read.h, nullptr, 0, nullptr, &avail, nullptr) || avail == 0) break;
+                DWORD to_read = static_cast<DWORD>(std::min<size_t>(avail, sizeof(ebuf)));
+                DWORD got = 0;
+                if (!ReadFile(h_err_read.h, ebuf, to_read, &got, nullptr) || got == 0) break;
+                out_stderr_tail.append(ebuf, got);
+                if (out_stderr_tail.size() > kMaxStderrTail) {
+                    out_stderr_tail.erase(0, out_stderr_tail.size() - kMaxStderrTail);
+                }
+            }
+        };
 
         constexpr ULONGLONG kTimeoutMs = 180000;
         ULONGLONG start_tick = GetTickCount64();
         for (;;) {
+            drain_err();
             DWORD wait_rc = WaitForSingleObject(h_proc.h, 100);
-            if (wait_rc == WAIT_OBJECT_0) break;
+            if (wait_rc == WAIT_OBJECT_0) {
+                drain_err();
+                break;
+            }
             if (!running.load(std::memory_order_relaxed)) {
                 TerminateProcess(h_proc.h, 1);
                 WaitForSingleObject(h_proc.h, 3000);
@@ -1855,8 +1935,9 @@ bool download_youtube_audio_ytdlp(const std::filesystem::path& ytdlp_exe,
 
     DWORD exit_code = 1;
     bool terminated = false;
+    std::string stderr_tail;
     if (!run_attempt({}, L"bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=mp3]/bestaudio[ext=opus]",
-                     exit_code, terminated)) {
+                     exit_code, terminated, stderr_tail)) {
         return false;
     }
 
@@ -1867,13 +1948,21 @@ bool download_youtube_audio_ytdlp(const std::filesystem::path& ytdlp_exe,
             L"youtube:player_client=tv,android_vr,ios"
         };
         if (!run_attempt(retry_args, L"bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=mp3]/bestaudio[ext=opus]",
-                         exit_code, terminated)) {
+                         exit_code, terminated, stderr_tail)) {
             return false;
         }
     }
 
     if (exit_code != 0) {
-        set_err(out_err, "yt-dlp exited with code " + std::to_string(exit_code));
+        std::string clean_err = trim(stderr_tail);
+        for (char& ch : clean_err) {
+            if (ch == '\r' || ch == '\n') ch = ' ';
+        }
+        if (!clean_err.empty()) {
+            set_err(out_err, "yt-dlp exited with code " + std::to_string(exit_code) + ": " + clean_err);
+        } else {
+            set_err(out_err, "yt-dlp exited with code " + std::to_string(exit_code));
+        }
         return false;
     }
 
