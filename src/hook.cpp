@@ -72,21 +72,34 @@ std::vector<uint8_t> make_abs_jmp_stub(uintptr_t target) {
 } // namespace
 
 uintptr_t alloc_near_page(uintptr_t image) {
-    uintptr_t a = image;
-    uintptr_t limit = image + 0x70000000ULL;
-    MEMORY_BASIC_INFORMATION mbi{};
-    while (a < limit) {
-        if (!VirtualQuery(reinterpret_cast<LPCVOID>(a), &mbi, sizeof(mbi))) return 0;
-        uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-        if (mbi.State == MEM_FREE && mbi.RegionSize >= 0x20000) {
-            uintptr_t want = (base + 0xFFFF) & ~uintptr_t(0xFFFF);
-            if (want < base + mbi.RegionSize) {
-                void* p = VirtualAlloc(reinterpret_cast<LPVOID>(want), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-                if (p) return reinterpret_cast<uintptr_t>(p);
+    auto try_range = [](uintptr_t start, uintptr_t limit) -> uintptr_t {
+        uintptr_t a = start;
+        MEMORY_BASIC_INFORMATION mbi{};
+        while (a < limit) {
+            if (!VirtualQuery(reinterpret_cast<LPCVOID>(a), &mbi, sizeof(mbi))) return 0;
+            uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+            if (mbi.State == MEM_FREE && mbi.RegionSize >= 0x20000) {
+                uintptr_t want = (base + 0xFFFF) & ~uintptr_t(0xFFFF);
+                if (want < base + mbi.RegionSize && want < limit) {
+                    void* p = VirtualAlloc(reinterpret_cast<LPVOID>(want), 0x1000,
+                                           MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+                    if (p) return reinterpret_cast<uintptr_t>(p);
+                }
             }
+            if (mbi.RegionSize == 0) break;
+            uintptr_t next = base + mbi.RegionSize;
+            if (next <= a) break;
+            a = next;
         }
-        if (mbi.RegionSize == 0) break;
-        a = base + mbi.RegionSize;
+        return 0;
+    };
+
+    constexpr uintptr_t kReach = 0x70000000ULL;
+    // Try above image first, then below image within rel32 reach (+-2 GB)
+    if (uintptr_t p = try_range(image, image + kReach)) return p;
+    uintptr_t lo = (image > kReach) ? (image - kReach) : 0x10000ULL;
+    if (lo < image) {
+        if (uintptr_t p = try_range(lo, image)) return p;
     }
     return 0;
 }
