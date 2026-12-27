@@ -43,6 +43,16 @@ std::string parse_str(const IniMap& ini, const std::string& key, const std::stri
     return (it != ini.end() && !it->second.empty()) ? it->second : def;
 }
 
+LogLevel parse_log_level(const IniMap& ini, const std::string& key, LogLevel def) {
+    auto it = ini.find(key);
+    if (it == ini.end()) return def;
+    std::string v = to_lower_ascii(trim(it->second));
+    if (v == "warn" || v == "warning") return LogLevel::Warn;
+    if (v == "error" || v == "err") return LogLevel::Error;
+    if (v == "info" || v == "debug") return LogLevel::Info;
+    return def;
+}
+
 bool paths_equal_ci(const std::filesystem::path& a, const std::filesystem::path& b) {
     std::wstring wa = a.lexically_normal().wstring();
     std::wstring wb = b.lexically_normal().wstring();
@@ -173,6 +183,8 @@ void StationManager::ensure_default_files() {
               << "album_art = true\n"
               << "show_hud = true\n"
               << "hot_reload = true\n"
+              << "log_level = info\n"
+              << "log_max_mb = 2\n"
               << "hud_x = 0.50\n"
               << "hud_y = 0.285\n"
               << "# Radio wheel placement for custom stations: alphabetical, first, last, or default\n"
@@ -187,6 +199,7 @@ void StationManager::ensure_default_files() {
               << "pause_key = Pause\n"
               << "vol_up_key = =\n"
               << "vol_down_key = -\n"
+              << "mute_key = none\n"
               << "rescan_key = F9\n"
               << "controller_wheel_skip = true\n\n"
               << "[streaming]\n"
@@ -252,6 +265,10 @@ void StationManager::load_config() {
     cfg_.album_art = parse_bool(ini, "general.album_art", true);
     cfg_.show_hud = parse_bool(ini, "general.show_hud", true);
     cfg_.hot_reload = parse_bool(ini, "general.hot_reload", true);
+    cfg_.log_level = parse_log_level(ini, "general.log_level", LogLevel::Info);
+    cfg_.log_max_mb = parse_int(ini, "general.log_max_mb", 2, 1, 32);
+    Logger::set_min_level(cfg_.log_level);
+    Logger::set_max_bytes(static_cast<uint64_t>(cfg_.log_max_mb) * 1024ULL * 1024ULL);
     cfg_.hud_x = parse_float(ini, "general.hud_x", 0.50f, 0.10f, 0.90f);
     cfg_.hud_y = parse_float(ini, "general.hud_y", 0.285f, 0.05f, 0.90f);
     {
@@ -275,6 +292,7 @@ void StationManager::load_config() {
     cfg_.keys.pause_vk = parse_vk_name(parse_str(ini, "controls.pause_key", "Pause"), VK_PAUSE);
     cfg_.keys.vol_up_vk = parse_vk_name(parse_str(ini, "controls.vol_up_key", "="), VK_OEM_PLUS);
     cfg_.keys.vol_down_vk = parse_vk_name(parse_str(ini, "controls.vol_down_key", "-"), VK_OEM_MINUS);
+    cfg_.keys.mute_vk = parse_vk_name(parse_str(ini, "controls.mute_key", "none"), 0);
     cfg_.keys.rescan_vk = parse_vk_name(parse_str(ini, "controls.rescan_key", "F9"), VK_F9);
     cfg_.keys.controller_wheel_skip = parse_bool(ini, "controls.controller_wheel_skip", true);
 
@@ -402,16 +420,34 @@ void StationManager::advance_radio_clock(StationData& st, std::chrono::steady_cl
 void StationManager::load_state() {
     if (!cfg_.remember_position) return;
     auto ini = parse_ini(base_dir_ / "state.ini");
+    std::error_code ec;
     for (auto& st : stations_) {
         std::string prefix = to_lower_ascii(st.id) + ".";
         std::string saved_file = parse_str(ini, prefix + "track", "");
         float saved_sec = parse_float(ini, prefix + "sec", 0.0f, 0.0f, 86400.0f);
         if (saved_file.empty()) continue;
-        for (size_t i = 0; i < st.order.size(); ++i) {
-            if (wide_to_utf8(st.tracks[st.order[i]].path.filename().wstring()) == saved_file) {
-                st.order_pos = i;
-                st.elapsed_sec = saved_sec;
-                break;
+        std::filesystem::path saved_rel(utf8_to_wide(saved_file));
+        // Primary: match relative path from station dir (handles duplicate filenames in subfolders)
+        bool matched = false;
+        if (!saved_rel.is_absolute() && !path_has_parent_ref(saved_rel)) {
+            std::filesystem::path want_full = (st.dir / saved_rel).lexically_normal();
+            for (size_t i = 0; i < st.order.size(); ++i) {
+                if (paths_equal_ci(st.tracks[st.order[i]].path, want_full)) {
+                    st.order_pos = i;
+                    st.elapsed_sec = saved_sec;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        // Fallback: legacy filename-only entries
+        if (!matched) {
+            for (size_t i = 0; i < st.order.size(); ++i) {
+                if (wide_to_utf8(st.tracks[st.order[i]].path.filename().wstring()) == saved_file) {
+                    st.order_pos = i;
+                    st.elapsed_sec = saved_sec;
+                    break;
+                }
             }
         }
     }
@@ -429,8 +465,13 @@ void StationManager::save_state() {
         for (const auto& st : stations_) {
             if (st.order.empty()) continue;
             const auto& tr = st.tracks[st.order[st.order_pos]];
+            std::error_code rec;
+            auto rel = std::filesystem::relative(tr.path, st.dir, rec);
+            std::string track_key = (!rec && !rel.empty() && !path_has_parent_ref(rel))
+                ? wide_to_utf8(rel.generic_wstring())
+                : wide_to_utf8(tr.path.filename().wstring());
             f << "[" << st.id << "]\n"
-              << "track=" << wide_to_utf8(tr.path.filename().wstring()) << "\n"
+              << "track=" << track_key << "\n"
               << "sec=" << st.elapsed_sec << "\n\n";
         }
         if (!f.good()) {
@@ -445,7 +486,12 @@ void StationManager::save_state() {
 }
 
 bool StationManager::hot_reload_config_if_changed(InputPoller* input_poller, HudSnapshot* hsnap) {
-    if (!cfg_.hot_reload) return false;
+    bool hot_reload_on = true;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        hot_reload_on = cfg_.hot_reload;
+    }
+    if (!hot_reload_on) return false;
     bool reloaded = false;
 
     // 1. Check global local_radio.ini
@@ -456,56 +502,90 @@ bool StationManager::hot_reload_config_if_changed(InputPoller* input_poller, Hud
         if (!ec && mtime != global_ini_mtime_) {
             global_ini_mtime_ = mtime;
             auto ini = parse_ini(global_ini_path);
-            bool prev_show_hud = cfg_.show_hud;
-            bool prev_album_art = cfg_.album_art;
+            bool prev_show_hud = false;
+            bool new_show_hud = false;
+            bool prev_album_art = false;
+            bool new_album_art = false;
+            float new_master_vol = 1.0f;
+            bool new_norm = true;
+            float new_target_lufs = -14.0f;
+            ControlKeys new_keys{};
+            float new_hud_x = 0.50f;
+            float new_hud_y = 0.285f;
+            LogLevel new_log_level = LogLevel::Info;
+            int new_log_max_mb = 2;
 
-            cfg_.shuffle = parse_bool(ini, "general.shuffle", cfg_.shuffle);
-            cfg_.radio_clock = parse_bool(ini, "general.radio_clock", cfg_.radio_clock);
-            if (ini.find("general.pause_with_radio") != ini.end()) {
-                cfg_.radio_clock = !parse_bool(ini, "general.pause_with_radio", !cfg_.radio_clock);
-            }
-            cfg_.remember_position = parse_bool(ini, "general.remember_position", cfg_.remember_position);
-            cfg_.album_art = parse_bool(ini, "general.album_art", cfg_.album_art);
-            cfg_.show_hud = parse_bool(ini, "general.show_hud", cfg_.show_hud);
-            cfg_.hot_reload = parse_bool(ini, "general.hot_reload", cfg_.hot_reload);
-            cfg_.hud_x = parse_float(ini, "general.hud_x", cfg_.hud_x, 0.10f, 0.90f);
-            cfg_.hud_y = parse_float(ini, "general.hud_y", cfg_.hud_y, 0.05f, 0.90f);
-            cfg_.master_volume = parse_float(ini, "audio.volume", cfg_.master_volume, 0.0f, 3.0f);
-            cfg_.normalize_lufs = parse_bool(ini, "audio.normalize_lufs", cfg_.normalize_lufs);
-            cfg_.target_lufs = parse_float(ini, "audio.target_lufs", cfg_.target_lufs, -24.0f, -8.0f);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                prev_show_hud = cfg_.show_hud;
+                prev_album_art = cfg_.album_art;
 
-            cfg_.keys.next_vk = parse_vk_name(parse_str(ini, "controls.next_key", "End"), VK_END);
-            cfg_.keys.prev_vk = parse_vk_name(parse_str(ini, "controls.prev_key", "Home"), VK_HOME);
-            cfg_.keys.pause_vk = parse_vk_name(parse_str(ini, "controls.pause_key", "Pause"), VK_PAUSE);
-            cfg_.keys.vol_up_vk = parse_vk_name(parse_str(ini, "controls.vol_up_key", "="), VK_OEM_PLUS);
-            cfg_.keys.vol_down_vk = parse_vk_name(parse_str(ini, "controls.vol_down_key", "-"), VK_OEM_MINUS);
-            cfg_.keys.rescan_vk = parse_vk_name(parse_str(ini, "controls.rescan_key", "F9"), VK_F9);
-            cfg_.keys.controller_wheel_skip = parse_bool(ini, "controls.controller_wheel_skip", cfg_.keys.controller_wheel_skip);
+                cfg_.shuffle = parse_bool(ini, "general.shuffle", cfg_.shuffle);
+                cfg_.radio_clock = parse_bool(ini, "general.radio_clock", cfg_.radio_clock);
+                if (ini.find("general.pause_with_radio") != ini.end()) {
+                    cfg_.radio_clock = !parse_bool(ini, "general.pause_with_radio", !cfg_.radio_clock);
+                }
+                cfg_.remember_position = parse_bool(ini, "general.remember_position", cfg_.remember_position);
+                cfg_.album_art = parse_bool(ini, "general.album_art", cfg_.album_art);
+                cfg_.show_hud = parse_bool(ini, "general.show_hud", cfg_.show_hud);
+                cfg_.hot_reload = parse_bool(ini, "general.hot_reload", cfg_.hot_reload);
+                cfg_.log_level = parse_log_level(ini, "general.log_level", cfg_.log_level);
+                cfg_.log_max_mb = parse_int(ini, "general.log_max_mb", cfg_.log_max_mb, 1, 32);
+                cfg_.hud_x = parse_float(ini, "general.hud_x", cfg_.hud_x, 0.10f, 0.90f);
+                cfg_.hud_y = parse_float(ini, "general.hud_y", cfg_.hud_y, 0.05f, 0.90f);
+                cfg_.master_volume = parse_float(ini, "audio.volume", cfg_.master_volume, 0.0f, 3.0f);
+                cfg_.normalize_lufs = parse_bool(ini, "audio.normalize_lufs", cfg_.normalize_lufs);
+                cfg_.target_lufs = parse_float(ini, "audio.target_lufs", cfg_.target_lufs, -24.0f, -8.0f);
 
-            if (input_poller) input_poller->set_keys(cfg_.keys);
-            if (hsnap) {
-                hsnap->enabled = cfg_.show_hud;
-                hsnap->hud_x = cfg_.hud_x;
-                hsnap->hud_y = cfg_.hud_y;
-                hsnap->key_vol_down = vk_to_label(cfg_.keys.vol_down_vk);
-                hsnap->key_vol_up   = vk_to_label(cfg_.keys.vol_up_vk);
-                hsnap->key_prev     = vk_to_label(cfg_.keys.prev_vk);
-                hsnap->key_next     = vk_to_label(cfg_.keys.next_vk);
-                hsnap->key_pause    = vk_to_label(cfg_.keys.pause_vk);
-            }
-            if (cfg_.show_hud && !prev_show_hud) hud_.start();
-            if (!cfg_.show_hud && prev_show_hud) hud_.stop();
+                cfg_.keys.next_vk = parse_vk_name(parse_str(ini, "controls.next_key", "End"), VK_END);
+                cfg_.keys.prev_vk = parse_vk_name(parse_str(ini, "controls.prev_key", "Home"), VK_HOME);
+                cfg_.keys.pause_vk = parse_vk_name(parse_str(ini, "controls.pause_key", "Pause"), VK_PAUSE);
+                cfg_.keys.vol_up_vk = parse_vk_name(parse_str(ini, "controls.vol_up_key", "="), VK_OEM_PLUS);
+                cfg_.keys.vol_down_vk = parse_vk_name(parse_str(ini, "controls.vol_down_key", "-"), VK_OEM_MINUS);
+                cfg_.keys.mute_vk = parse_vk_name(parse_str(ini, "controls.mute_key", "none"), 0);
+                cfg_.keys.rescan_vk = parse_vk_name(parse_str(ini, "controls.rescan_key", "F9"), VK_F9);
+                cfg_.keys.controller_wheel_skip = parse_bool(ini, "controls.controller_wheel_skip", cfg_.keys.controller_wheel_skip);
 
-            std::lock_guard<std::mutex> lk(mu_);
-            if (active_idx_ >= 0 && active_idx_ < static_cast<int>(stations_.size())) {
-                engine::set_active_audio_station(active_idx_, cfg_.master_volume * stations_[active_idx_].volume);
-                if (!cfg_.album_art && prev_album_art) {
-                    engine::set_station_cover(active_idx_, 0, {});
+                new_show_hud = cfg_.show_hud;
+                new_album_art = cfg_.album_art;
+                new_master_vol = cfg_.master_volume;
+                new_norm = cfg_.normalize_lufs;
+                new_target_lufs = cfg_.target_lufs;
+                new_keys = cfg_.keys;
+                new_hud_x = cfg_.hud_x;
+                new_hud_y = cfg_.hud_y;
+                new_log_level = cfg_.log_level;
+                new_log_max_mb = cfg_.log_max_mb;
+
+                if (active_idx_ >= 0 && active_idx_ < static_cast<int>(stations_.size())) {
+                    const auto& ast = stations_[active_idx_];
+                    engine::set_active_audio_station(active_idx_, ast.muted ? 0.0f : (new_master_vol * ast.volume));
+                    if (!new_album_art && prev_album_art) {
+                        engine::set_station_cover(active_idx_, 0, {});
+                    }
                 }
             }
-            Logger::write("config: hot-reloaded local_radio.ini (vol=%.2f, norm=%d, target=%.1f LUFS, hud=%d, art=%d)",
-                          cfg_.master_volume, cfg_.normalize_lufs ? 1 : 0, cfg_.target_lufs,
-                          cfg_.show_hud ? 1 : 0, cfg_.album_art ? 1 : 0);
+
+            Logger::set_min_level(new_log_level);
+            Logger::set_max_bytes(static_cast<uint64_t>(new_log_max_mb) * 1024ULL * 1024ULL);
+
+            if (input_poller) input_poller->set_keys(new_keys);
+            if (hsnap) {
+                hsnap->enabled = new_show_hud;
+                hsnap->hud_x = new_hud_x;
+                hsnap->hud_y = new_hud_y;
+                hsnap->key_vol_down = vk_to_label(new_keys.vol_down_vk);
+                hsnap->key_vol_up   = vk_to_label(new_keys.vol_up_vk);
+                hsnap->key_prev     = vk_to_label(new_keys.prev_vk);
+                hsnap->key_next     = vk_to_label(new_keys.next_vk);
+                hsnap->key_pause    = vk_to_label(new_keys.pause_vk);
+            }
+            if (new_show_hud && !prev_show_hud) hud_.start();
+            if (!new_show_hud && prev_show_hud) hud_.stop();
+
+            Logger::write("config: hot-reloaded local_radio.ini (vol=%.2f, norm=%d, target=%.1f LUFS, hud=%d, art=%d, log_max=%dMB)",
+                          new_master_vol, new_norm ? 1 : 0, new_target_lufs,
+                          new_show_hud ? 1 : 0, new_album_art ? 1 : 0, new_log_max_mb);
             reloaded = true;
         }
     }
@@ -536,7 +616,7 @@ bool StationManager::hot_reload_config_if_changed(InputPoller* input_poller, Hud
             rebuild_play_order(st, true);
         }
         if (i == active_idx_) {
-            engine::set_active_audio_station(i, cfg_.master_volume * st.volume);
+            engine::set_active_audio_station(i, st.muted ? 0.0f : (cfg_.master_volume * st.volume));
         }
         Logger::write("config: hot-reloaded station[%d] '%s' station.ini (shuffle=%d, radio_clock=%d, vol=%.2f)",
                       i, st.name.c_str(), st.shuffle ? 1 : 0, st.radio_clock ? 1 : 0, st.volume);
@@ -895,7 +975,7 @@ void StationManager::switch_to_station(int idx) {
         need_seek_ = true;
         seek_target_sec_ = st.elapsed_sec;
         ++command_gen_;
-        engine::set_active_audio_station(idx, cfg_.master_volume * st.volume);
+        engine::set_active_audio_station(idx, st.muted ? 0.0f : (cfg_.master_volume * st.volume));
         publish_now_playing(idx);
         Logger::write("radio: tuned to [%d] '%s'", idx, st.name.c_str());
     } else {
@@ -955,9 +1035,25 @@ void StationManager::handle_control_action(ControlAction act, int tuned_idx, boo
         auto& vst = stations_[vol_idx];
         float delta = (act == ControlAction::VolUp) ? 0.05f : -0.05f;
         vst.volume = std::clamp(std::round((vst.volume + delta) * 20.0f) / 20.0f, 0.0f, 2.0f);
+        vst.muted = false;
         if (vol_idx == active_idx_) {
             engine::set_active_audio_station(active_idx_, cfg_.master_volume * vst.volume);
         }
+        out_bump_toast = true;
+        return;
+    }
+
+    if (act == ControlAction::ToggleMute) {
+        int mute_idx = (active_idx_ >= 0 && active_idx_ < static_cast<int>(stations_.size()))
+            ? active_idx_
+            : ((tuned_idx >= 0 && tuned_idx < static_cast<int>(stations_.size())) ? tuned_idx : -1);
+        if (mute_idx < 0) return;
+        auto& mst = stations_[mute_idx];
+        mst.muted = !mst.muted;
+        if (mute_idx == active_idx_) {
+            engine::set_active_audio_station(active_idx_, mst.muted ? 0.0f : (cfg_.master_volume * mst.volume));
+        }
+        Logger::write("radio: [%d] '%s' %s", mute_idx, mst.name.c_str(), mst.muted ? "muted" : "unmuted");
         out_bump_toast = true;
         return;
     }
@@ -1100,7 +1196,7 @@ void StationManager::control_loop() {
                         hsnap.radio_off = (detected < 0);
                         hsnap.wheel_open = wheel_open && (tuned_idx >= 0 || detected >= 0);
                         hsnap.paused = st.paused;
-                        hsnap.volume = std::clamp(cfg_.master_volume * st.volume, 0.0f, 2.0f);
+                        hsnap.volume = st.muted ? 0.0f : std::clamp(cfg_.master_volume * st.volume, 0.0f, 2.0f);
                         hsnap.station_name = st.name;
 
                         hsnap.has_track = !st.order.empty();
@@ -1165,6 +1261,7 @@ void StationManager::decoder_loop() {
     size_t frames_decoded_this_track = 0;
     size_t consecutive_failures = 0;
     int failure_station = -1;
+    bool next_warmed = false;
 
     while (running_.load(std::memory_order_relaxed)) {
         int cur_station = -1;
@@ -1173,6 +1270,9 @@ void StationManager::decoder_loop() {
         bool paused = false;
         bool want_seek = false;
         double seek_sec = 0.0;
+        bool want_album_art = true;
+        bool want_normalize = true;
+        float want_target_lufs = -14.0f;
         std::filesystem::path track_path;
         std::filesystem::path station_dir;
         TrackTags tags;
@@ -1199,6 +1299,9 @@ void StationManager::decoder_loop() {
             want_seek = need_seek_;
             seek_sec = seek_target_sec_;
             need_seek_ = false;
+            want_album_art = cfg_.album_art;
+            want_normalize = cfg_.normalize_lufs;
+            want_target_lufs = cfg_.target_lufs;
         }
 
         if (failure_station != cur_station) {
@@ -1221,6 +1324,7 @@ void StationManager::decoder_loop() {
             open_station = cur_station;
             open_track = cur_track;
             frames_decoded_this_track = 0;
+            next_warmed = false;
 
             if (!dec.open(track_path)) {
                 ++consecutive_failures;
@@ -1257,7 +1361,7 @@ void StationManager::decoder_loop() {
             // Update the station's wheel tile IMMEDIATELY (before any slow first-play LUFS scan)
             // and re-verify under lock that this station & track are still active so a fast skip,
             // station switch, or radio-OFF revert can never be overwritten by a stale decode.
-            if (cfg_.album_art) {
+            if (want_album_art) {
                 auto raw_cover = extract_track_cover_bytes(track_path, station_dir);
                 std::vector<uint8_t> px;
                 uint64_t cov_hash = 0;
@@ -1298,8 +1402,8 @@ void StationManager::decoder_loop() {
                 }
             }
 
-            track_gain = cfg_.normalize_lufs
-                ? loudness_.get_track_gain(track_path, tags.has_replaygain, tags.replaygain_db, cfg_.target_lufs)
+            track_gain = want_normalize
+                ? loudness_.get_track_gain(track_path, tags.has_replaygain, tags.replaygain_db, want_target_lufs)
                 : 1.0f;
             loudness_.save();
 

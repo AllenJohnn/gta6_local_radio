@@ -28,6 +28,8 @@ struct GlobalConfig {
     bool album_art = true;
     bool show_hud = true;
     bool hot_reload = true;
+    LogLevel log_level = LogLevel::Info;
+    int log_max_mb = 2;
     float hud_x = 0.50f;
     float hud_y = 0.285f;
     engine::WheelOrder wheel_order = engine::WheelOrder::Alphabetical;
@@ -60,6 +62,7 @@ struct StationData {
     double elapsed_sec = 0.0;
     std::chrono::steady_clock::time_point last_clock_update{};
     bool paused = false;
+    bool muted = false;
     bool decode_stalled = false; // true after all tracks in station failed consecutively
     std::filesystem::file_time_type ini_mtime{};
 };
