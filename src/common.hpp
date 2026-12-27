@@ -288,7 +288,26 @@ public:
         va_end(ap);
     }
 
+    static void set_min_level(LogLevel lvl) {
+        std::lock_guard<std::mutex> lk(mu());
+        min_level_() = lvl;
+    }
+
+    static LogLevel min_level() {
+        std::lock_guard<std::mutex> lk(mu());
+        return min_level_();
+    }
+
+    static void set_max_bytes(uint64_t max_bytes) {
+        std::lock_guard<std::mutex> lk(mu());
+        max_bytes_() = (max_bytes >= 4096) ? max_bytes : 4096;
+    }
+
     static void vwrite(LogLevel level, const char* fmt, va_list ap) {
+        {
+            std::lock_guard<std::mutex> lk(mu());
+            if (static_cast<int>(level) < static_cast<int>(min_level_())) return;
+        }
         char buf[1024];
         vsnprintf(buf, sizeof(buf), fmt, ap);
         buf[sizeof(buf) - 1] = '\0';
@@ -376,6 +395,7 @@ private:
     static uint64_t& max_bytes_() { static uint64_t v = kDefaultMaxBytes; return v; }
     static int& max_backups_() { static int v = kDefaultMaxBackups; return v; }
     static uint64_t& current_bytes_() { static uint64_t v = 0; return v; }
+    static LogLevel& min_level_() { static LogLevel v = LogLevel::Info; return v; }
 };
 
 inline void log_msg(const std::string& s) { Logger::write("%s", s.c_str()); }
