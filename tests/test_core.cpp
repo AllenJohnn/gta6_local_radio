@@ -80,9 +80,16 @@ void test_ring_buffer() {
     assert(rb.available() == 2048);
 
     float l[256], r[256], m[256];
+    // First block ramps linearly from 0..1 across 256 frames (~5.3 ms click-free fade-in)
     assert(rb.pop_planar(l, r, m, 256, 1.0f));
-    assert(std::fabs(l[10] - 0.01f) < 1e-6f);
-    assert(std::fabs(r[10] + 0.01f) < 1e-6f);
+    assert(std::fabs(l[0]) < 1e-6f);
+    assert(std::fabs(l[10] - (0.01f * (10.0f / 256.0f))) < 1e-6f);
+    assert(std::fabs(r[10] + (0.01f * (10.0f / 256.0f))) < 1e-6f);
+    assert(std::fabs(m[10]) < 1e-6f);
+    // Second block is at full unattenuated amplitude
+    assert(rb.pop_planar(l, r, m, 256, 1.0f));
+    assert(std::fabs(l[10] - (0.266f)) < 1e-6f);
+    assert(std::fabs(r[10] + (0.266f)) < 1e-6f);
     assert(std::fabs(m[10]) < 1e-6f);
 
     rb.request_flush();
@@ -2556,8 +2563,36 @@ void test_hardening_paths_logger_and_decoder() {
     while (rb.pop_planar(l, r, m, 256, 1.0f)) {}
     assert(rb.underrun_count() >= 1);
 
+    // 6. json_min rejects excessively large node counts cleanly
+    {
+        std::string huge_arr = "[";
+        for (int i = 0; i < 100050; ++i) {
+            if (i > 0) huge_arr.push_back(',');
+            huge_arr.push_back('0');
+        }
+        huge_arr.push_back(']');
+        lr::json::Value jv;
+        assert(!lr::json::parse(huge_arr, jv));
+    }
+
+    // 7. Logger respects minimum severity level filtering
+    {
+        auto lvl_log = base / "lvl.log";
+        lr::Logger::init(lvl_log, 65536, 1);
+        lr::Logger::set_min_level(lr::LogLevel::Error);
+        lr::Logger::write("should_be_filtered_info");
+        lr::Logger::warn("should_be_filtered_warn");
+        lr::Logger::error("should_be_kept_error");
+        lr::Logger::set_min_level(lr::LogLevel::Info);
+        std::ifstream lf(lvl_log);
+        std::string contents((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
+        assert(contents.find("should_be_filtered_info") == std::string::npos);
+        assert(contents.find("should_be_filtered_warn") == std::string::npos);
+        assert(contents.find("should_be_kept_error") != std::string::npos);
+    }
+
     std::filesystem::remove_all(base, ec);
-    std::printf("[PASS] hardening (paths, rotating radio.log, corrupt audio, NaN/Inf, underruns)\n");
+    std::printf("[PASS] hardening (paths, rotating radio.log, log level, json cap, corrupt audio, NaN/Inf, underruns)\n");
 }
 
 } // namespace
