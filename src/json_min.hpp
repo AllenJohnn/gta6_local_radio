@@ -86,8 +86,10 @@ public:
     }
 
 private:
+    static constexpr size_t kMaxNodes = 100000;
     const std::string& s_;
     size_t pos_ = 0;
+    size_t nodes_ = 0;
 
     void skip_ws() {
         while (pos_ < s_.size() && (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\r' || s_[pos_] == '\n')) {
@@ -155,7 +157,7 @@ private:
     }
 
     bool parse_value(Value& out, int depth) {
-        if (depth > 64) return false;
+        if (depth > 64 || ++nodes_ > kMaxNodes) return false;
         skip_ws();
         if (pos_ >= s_.size()) return false;
         char c = s_[pos_];
