@@ -1424,6 +1424,35 @@ void StationManager::decoder_loop() {
 
         // Throttle producer when ring buffer is >= 75% full (~1.02 s buffered)
         if (ring_.available() > (ring_.capacity() * 3) / 4) {
+            // While buffered, opportunistically pre-measure next track's LUFS during the last 15s
+            if (want_normalize && !next_warmed) {
+                std::filesystem::path next_path;
+                TrackTags next_tags;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (cur_station == active_idx_ && cur_gen == command_gen_ &&
+                        cur_station < static_cast<int>(stations_.size())) {
+                        auto& st = stations_[cur_station];
+                        if (st.order.size() > 1 && cur_track < st.tracks.size()) {
+                            double dur = st.tracks[cur_track].duration_sec;
+                            if (dur >= 20.0 && st.elapsed_sec >= (dur - 15.0)) {
+                                size_t next_pos = (st.order_pos + 1) % st.order.size();
+                                size_t next_ti = st.order[next_pos];
+                                ensure_track_tags(st, next_ti);
+                                next_path = st.tracks[next_ti].path;
+                                next_tags = st.tracks[next_ti].tags;
+                            }
+                        }
+                    }
+                }
+                if (!next_path.empty()) {
+                    next_warmed = true;
+                    (void)loudness_.get_track_gain(next_path, next_tags.has_replaygain,
+                                                   next_tags.replaygain_db, want_target_lufs);
+                    loudness_.save();
+                    continue;
+                }
+            }
             Sleep(8);
             continue;
         }
