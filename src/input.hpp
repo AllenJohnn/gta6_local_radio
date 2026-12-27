@@ -13,6 +13,7 @@ enum class ControlAction {
     PlayPause,
     VolUp,
     VolDown,
+    ToggleMute,
     Rescan
 };
 
@@ -22,6 +23,7 @@ struct ControlKeys {
     int pause_vk = VK_PAUSE;
     int vol_up_vk = VK_OEM_PLUS;
     int vol_down_vk = VK_OEM_MINUS;
+    int mute_vk = 0; // unbound by default; set mute_key = M (or similar) in local_radio.ini
     int rescan_vk = VK_F9;
     bool controller_wheel_skip = true;
 };
@@ -47,6 +49,7 @@ private:
     bool prev_next_ = false;
     bool prev_prev_ = false;
     bool prev_pause_ = false;
+    bool prev_mute_ = false;
     bool prev_rescan_ = false;
     bool prev_pad_next_ = false;
     bool prev_pad_prev_ = false;

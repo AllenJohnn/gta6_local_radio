@@ -73,13 +73,13 @@ InputPoller::InputPoller(const ControlKeys& keys) : keys_(keys) {}
 ControlAction InputPoller::poll() {
     if (!game_window_focused()) {
         // Drain GetAsyncKeyState 0x0001 latch bits while unfocused so alt-tabbed typing never fires on return
-        for (int vk : { keys_.next_vk, keys_.prev_vk, keys_.pause_vk, keys_.rescan_vk,
+        for (int vk : { keys_.next_vk, keys_.prev_vk, keys_.pause_vk, keys_.mute_vk, keys_.rescan_vk,
                         keys_.vol_up_vk, keys_.vol_down_vk,
                         keys_.vol_up_vk == VK_OEM_PLUS ? VK_ADD : 0,
                         keys_.vol_down_vk == VK_OEM_MINUS ? VK_SUBTRACT : 0 }) {
             if (vk > 0) (void)GetAsyncKeyState(vk);
         }
-        prev_next_ = prev_prev_ = prev_pause_ = prev_rescan_ = false;
+        prev_next_ = prev_prev_ = prev_pause_ = prev_mute_ = prev_rescan_ = false;
         prev_pad_next_ = prev_pad_prev_ = prev_pad_pause_ = false;
         vup_next_ms_ = vdown_next_ms_ = pad_vup_next_ms_ = pad_vdown_next_ms_ = 0;
         holding_volume_ = false;
@@ -111,6 +111,7 @@ ControlAction InputPoller::poll() {
     if (rising_edge(keys_.next_vk, prev_next_))   { using_gamepad_ = false; return ControlAction::NextTrack; }
     if (rising_edge(keys_.prev_vk, prev_prev_))   { using_gamepad_ = false; return ControlAction::PrevTrack; }
     if (rising_edge(keys_.pause_vk, prev_pause_)) { using_gamepad_ = false; return ControlAction::PlayPause; }
+    if (rising_edge(keys_.mute_vk, prev_mute_))   { using_gamepad_ = false; return ControlAction::ToggleMute; }
     if (rising_edge(keys_.rescan_vk, prev_rescan_)) { using_gamepad_ = false; return ControlAction::Rescan; }
 
     if (repeat_key(kb_vup_held, kb_vup_tap, now, vup_next_ms_))     { using_gamepad_ = false; return ControlAction::VolUp; }
