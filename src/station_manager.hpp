@@ -27,6 +27,7 @@ struct GlobalConfig {
     bool remember_position = true;
     bool album_art = true;
     bool show_hud = true;
+    bool hot_reload = true;
     float hud_x = 0.50f;
     float hud_y = 0.285f;
     engine::WheelOrder wheel_order = engine::WheelOrder::Alphabetical;
@@ -59,6 +60,8 @@ struct StationData {
     double elapsed_sec = 0.0;
     std::chrono::steady_clock::time_point last_clock_update{};
     bool paused = false;
+    bool decode_stalled = false; // true after all tracks in station failed consecutively
+    std::filesystem::file_time_type ini_mtime{};
 };
 
 class StationManager {
@@ -85,6 +88,7 @@ public:
 private:
     void ensure_default_files();
     void load_config();
+    bool hot_reload_config_if_changed(InputPoller* input_poller, HudSnapshot* hsnap);
     void scan_station_tracks(StationData& st, bool preserve_current);
     void rebuild_play_order(StationData& st, bool keep_current);
     void ensure_track_tags(StationData& st, size_t track_idx);
@@ -101,6 +105,7 @@ private:
     void on_track_ready(int station_idx, const std::filesystem::path& path);
 
     std::filesystem::path base_dir_;
+    std::filesystem::file_time_type global_ini_mtime_{};
     GlobalConfig cfg_;
     LoudnessCache loudness_;
     StereoRingBuffer<> ring_;

@@ -4,6 +4,9 @@
 
 #include <cmath>
 #include <mutex>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 namespace lr::engine {
 namespace {
@@ -507,7 +510,11 @@ void ensure_title_tls(uintptr_t image) {
     done = true;
 
     uintptr_t tls_array = 0;
+#ifdef _MSC_VER
+    tls_array = static_cast<uintptr_t>(__readgsqword(0x58));
+#else
     asm volatile("movq %%gs:0x58, %0" : "=r"(tls_array));
+#endif
     uint32_t idx = rd(image + G_TLS_INDEX);
     uintptr_t block = rq(tls_array + 8ULL * idx);
     if (!block || rb(block + 8) == 0) {
@@ -885,7 +892,11 @@ void replace_wave_player_audio(uintptr_t wp) {
         int spins = 0;
         while (g_tick_ready.load(std::memory_order_acquire) != tick) {
             if (++spins > 20000) { lost = true; break; }
+#ifdef _MSC_VER
+            _mm_pause();
+#else
             asm volatile("pause");
+#endif
         }
     }
 
@@ -909,7 +920,8 @@ void replace_wave_player_audio(uintptr_t wp) {
         const float* src = (ch == 1) ? (blk + 2 * kBlockFrames) : (blk + (c & 1u) * kBlockFrames);
         auto* dst = reinterpret_cast<float*>(out_bufs + static_cast<size_t>(slot) * 0x400);
         for (size_t k = 0; k < kBlockFrames; ++k) {
-            dst[k] = src[k] * hg;
+            float sample = src[k] * hg;
+            dst[k] = std::isfinite(sample) ? std::clamp(sample, -1.0f, 1.0f) : 0.0f;
         }
     }
 }

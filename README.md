@@ -1,150 +1,193 @@
-# GTA6 Local Radio Mod
+# GTA6 Local Radio
 
-A local custom radio mod for GTA VI (Xbox Series v1.0.2.1 running on Windows via **VODKA**, **Larp**, **Larp More Better (LMB)**, **LarpCity**, **VIctory**, **Vesper**, **YOTIKZ**, **VISE**, and other compatible `larp`-based runners). Put your own music folders in `stations/` and they show up as separate stations on the in-game radio wheel.
+Custom local radio stations for **GTA VI** (Xbox Series v1.0.2.1 running on Windows via **VISE**, **VODKA**, **Larp**, **LMB**, **LarpCity**, **VIctory**, **Vesper**, **YOTIKZ**, and other compatible `larp`-based runners).
+
+Drop folders of music into `stations/` and each subfolder appears as its own station on the in-game radio wheel — routed through the game's WavePlayer mixer at 48 kHz stereo so audio plays from car speakers, muffles behind doors, attenuates with distance, and follows the in-game radio volume.
 
 ![In-game GTA VI radio wheel showing custom station, live album cover art, track title/artist, and volume bar](assets/screenshot.jpg)
 
-Downloads:
-- [Install-Local-Radio.cmd](https://github.com/hech765/GTA6-Local-Radio-Mod/releases/latest/download/Install-Local-Radio.cmd) (1-click installer)
-- [GTA6-Local-Radio.zip](https://github.com/hech765/GTA6-Local-Radio-Mod/releases/latest/download/GTA6-Local-Radio.zip)
-- [All releases](https://github.com/hech765/GTA6-Local-Radio-Mod/releases)
+> **Based on / forked from** [hech765/GTA6-Local-Radio-Mod](https://github.com/hech765/GTA6-Local-Radio-Mod) (MIT License, upstream commit `ae0f323`, v1.2.1).
+> This fork preserves the upstream MIT license and copyright header in [LICENSE](LICENSE), and adds MSVC x64 + CMake build support, rotating `radio.log` diagnostics, path/decoder/mixer hardening, a larger lock-free ring buffer with underrun tracking, atomic cache/state writes, and safe live config hot-reload.
 
-## What it does
+---
 
-Each subfolder you put inside `stations/` becomes its own station on the radio wheel (up to 32 stations). Audio is fed into the game's WavePlayer mixer at 48 kHz stereo, so it comes from car speakers, muffles behind doors, fades with distance, and uses the normal radio volume setting.
+## Features
 
-Supports `.mp3`, `.flac`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.wma`, and `.opus`. Reads track title/artist tags (falls back to filename), displays each track's embedded or per-track album cover live on the radio wheel (`album_art = true`, with album-folder `cover.jpg`/`folder.jpg` fallback), normalizes loudness to around -14 LUFS to match built-in stations, and lets you drop an `icon.png` in each station folder as the station's default wheel icon. Syncs tracks directly from **Spotify**, **Apple Music**, **YouTube / YouTube Music**, **Deezer**, **Tidal**, **Qobuz**, and **Plex Media Server** via `links.txt` **out of the box with zero backend server, zero API keys, and zero cookies** (and also auto-upgrades to [Sabrina Listens](https://github.com/hech765/sabrina-listens) if you run one). Local-only stations stay completely offline with zero network overhead, no extra DLLs, and the decoder thread sleeps when you aren't tuned to a custom station.
+- **Up to 32 custom stations:** Each subfolder in `stations/` becomes a separate wheel station (up to 4,096 tracks per station).
+- **Audio format support:** `.mp3`, `.flac`, `.wav`, `.ogg`, `.oga`, `.m4a`, `.aac`, `.wma`, and `.opus` decoded via `miniaudio` + `stb_vorbis` with Windows Media Foundation fallback (plus lossless in-place DASH fMP4 defragmentation for fragmented `.m4a` files).
+- **Metadata & artwork:** Reads ID3v2/ID3v1, FLAC/OGG/Opus Vorbis comments, and MP4 `ilst` tags (`Artist - Title` fallback to filename). Loads per-station `icon.png` / `logo.png` / `icon.jpg` / `logo.jpg` / `icon.jpeg` (256×256 RGBA8) or generates a vinyl badge, plus embedded / sidecar per-track album covers on the radio wheel (`album_art = true`).
+- **Smooth ring-buffered decoding & normalization:** 65,536-frame (~1.36 s @ 48 kHz) lock-free SPSC stereo ring buffer (`~512 KB`), 2,048-frame decode chunks, optional ITU-R BS.1770 K-weighted loudness normalization (`normalize_lufs = true`, target `-14.0` LUFS, ReplayGain-aware) with a soft peak limiter and `NaN`/`Inf` sample sanitization on both decoder and mixer paths.
+- **Hardened error handling:** Validates paths against traversal and symlinks outside `stations/`, skips unreadable/corrupt/0-byte files cleanly, caps icon/INI/MP4 atom sizes, stalls playback gracefully with an error log if every track in a station fails, and writes `state.ini` and `loudness_cache.tsv` atomically.
+- **Rotating diagnostics (`radio.log`):** Writes timestamped `INFO`/`[WARN]`/`[ERROR]` entries next to `local_radio.asi`, rotates at 2 MB (keeping up to 3 backups: `radio.log.1`–`radio.log.3`), and preserves previous session logs on launch. Logs station count, loaded track counts, ring buffer configuration/underruns, decoder errors, and hook status.
+- **Safe config hot-reload:** Automatically detects edits to `local_radio.ini` and per-station `station.ini` every ~2 seconds (`hot_reload = true`) and also reloads on `F9` rescan.
+- **Optional streaming links (`links.txt`):** Supports Spotify, Apple Music, YouTube / YouTube Music, Deezer, Tidal, Qobuz, and Plex Media Server URLs (direct zero-server mode via `yt-dlp`, or optional [Sabrina Listens](https://github.com/hech765/sabrina-listens) backend). Local-only stations stay completely offline and never load `winhttp.dll`.
+- **Wheel ordering & HUD:** Alphabetical insertion alongside built-in stations by default (`wheel_order = alphabetical`), optional per-station `order =` override, and frameless progress/volume bars (rendered in-frame via VISE's UI bridge when available, or as a Per-Monitor HiDPI layered window on other runners).
 
-## Compatibility & Supported Runners
+---
 
-`local_radio.asi` locates the mapped **GTA VI Xbox Series v1.0.2.1** (`game_scarlett_master.exe`) image dynamically by code signature rather than by runner name, so it works across any runner that runs the `1.0.2.1` build and loads `.asi` plugins:
+## Runner Compatibility (VISE & Others)
 
-- **VODKA** (`mods/`)
-- **Larp / Larp More Better (LMB)** (`mods/`)
-- **LarpCity** (`mods/`)
-- **VIctory / Vesper / YOTIKZ / Foxhound / Darner / OceanDrive** (`mods/`)
-- **VISE** (`plugins/`)
+`local_radio.asi` locates the mapped **GTA VI Xbox Series v1.0.2.1** (`game_scarlett_master.exe`) image dynamically by code signature rather than runner name:
 
-`Install-Local-Radio.cmd` automatically detects all of these runner folders and picks `mods/` or `plugins/` accordingly.
+| Runner | Plugin Directory | HUD Rendering |
+| :--- | :--- | :--- |
+| **VISE** | `plugins/` | Native in-frame UI bridge when `enable_overlay = true` (captured by OBS/ShadowPlay/Game Bar) |
+| **VODKA** | `mods/` | Per-Monitor HiDPI layered overlay window (hidden when idle) |
+| **Larp / LMB / LarpCity** | `mods/` | Per-Monitor HiDPI layered overlay window (hidden when idle) |
+| **VIctory / Vesper / YOTIKZ / Foxhound / Darner / OceanDrive** | `mods/` | Per-Monitor HiDPI layered overlay window (hidden when idle) |
 
-## Install
+> **Note:** On **VISE**, place `local_radio.asi`, `local_radio.ini`, and `stations/` inside `plugins/`. On all other listed runners, place them inside `mods/`.
 
-### Installer
-1. Close the game.
-2. Run `Install-Local-Radio.cmd`, pick `[1] Install / Update`, and choose your runner folder (where `vodka.exe`, `larp.exe`, `larp-launcher.exe`, `lmb.toml`, etc. is).
-3. When prompted to enable zero-server streaming links, press `Y` — it automatically installs `yt-dlp.exe`, creates `stations/Streaming Radio/links.txt`, and offers to open `links.txt` right in Notepad so you can paste Spotify / Apple Music / YouTube / Deezer / Tidal / Qobuz / Plex links immediately. (You can also open or create more streaming stations anytime via `[2] Open / Edit links.txt` in the installer.)
-4. Or drop local music files into subfolders inside `stations/` (via `[3] Open Stations Folder`):
+---
+
+## Setup
+
+### Manual Install
+1. Build or obtain `local_radio.asi`.
+2. Copy `local_radio.asi` into your runner's `plugins/` (VISE) or `mods/` (VODKA / Larp / LMB / etc.) folder.
+3. Create a `stations/` folder next to `local_radio.asi` and add one subfolder per station:
 
 ```text
 stations/
   Synthwave FM/
-    icon.png        (optional)
+    icon.png        (optional: station logo, or logo.png / icon.jpg / logo.jpg)
     station.ini     (optional: name=, shuffle=, volume=, radio_clock=, pause_with_radio=, order=)
     links.txt       (optional: Spotify / Apple / YouTube / Deezer / Tidal / Qobuz / Plex URLs)
-    track1.mp3
-    track2.flac
+    01 - Track One.mp3
+    02 - Track Two.flac
   Hip-Hop/
     song.m4a
 ```
 
-5. Launch the game and open the radio wheel.
+4. Launch the game once to generate `local_radio.ini` next to `local_radio.asi` (with default settings and comments).
 
-If your music is already somewhere else on disk, run the game once so `local_radio.ini` gets created next to `local_radio.asi`, then change `stations_dir` to that folder path.
+### Installer Script
+You can also run [`installer/Install-Local-Radio.cmd`](installer/Install-Local-Radio.cmd) to auto-detect runner folders, pick `plugins/` or `mods/`, optionally set up `yt-dlp` (`tools\yt-dlp\`), create `links.txt`, or pre-sync streaming tracks offline before launching the game.
 
-### Manual
-Grab `local_radio.asi` from Releases and drop it into your runner's `mods/` folder (or `plugins/` if you use VISE). Create a `stations/` folder next to it and add your station subfolders.
+---
 
-## Streaming Links (Spotify, Apple Music, YouTube / YT Music, Deezer, Tidal, Qobuz & Plex)
+## Configuration & Hot-Reload
 
-**Works out of the box with ZERO backend server, ZERO API keys, and ZERO cookies!**
-
-Drop a `links.txt` file inside any `stations/<StationName>/` folder with track, album, or playlist URLs (one URL per line; blank lines and `#` comments are ignored):
-
-```text
-# stations/Vice Vibes/links.txt
-https://open.spotify.com/playlist/37i9dQZF1DXdLEN7aqioXM
-https://music.apple.com/us/album/example/123456789
-https://music.youtube.com/playlist?list=RDCLAK5uy_example
-https://www.deezer.com/us/playlist/example-id
-https://tidal.com/browse/playlist/example-id
-https://open.qobuz.com/track/12345678
-plex://playlist/42
-```
-
-### How Direct Mode works (zero-server default)
-1. **1-click setup (one-folder `yt-dlp` — zero temp-unpacking lag):** `Install-Local-Radio.cmd` automatically downloads and extracts the official one-folder `yt-dlp_win.zip` into `mods/tools/yt-dlp/` (or `plugins/tools/yt-dlp/` on VISE) during `[1] Install / Update` — or anytime later via `[4] Install / Update yt-dlp`. Because it's unpacked once instead of using the single-file PyInstaller `.exe`, there is **zero `%TEMP%\_MEI` unpacking** and **zero Windows Defender scan spikes** while playing. **No `ffmpeg`, no Python, no backend server, no API keys, and no browser cookies are required.**
-2. **Batched URL resolution + native C++ WinHTTP downloads:** Instead of spawning `yt-dlp` 50 times for a 50-track playlist, `local_radio.asi` resolves signed audio stream URLs in batches (first 2 tracks immediately for fast stream-first playback, then batches of 10) and downloads the native `.m4a` / `.mp3` / `.opus` streams directly inside C++ WinHTTP at **< 0.2% CPU** (with automatic per-track fallback if a URL ever needs `yt-dlp` directly). Want **0.0% in-game sync CPU**? Run **`[5] Pre-Sync links.txt now`** in `Install-Local-Radio.cmd` before launching GTA VI!
-3. **Accurate studio-track matching:** Public metadata resolvers read tracklists, durations, and artwork directly from Spotify, Apple Music, YouTube / YouTube Music, Deezer, Tidal, and Qobuz links. For each song, the mod checks **Odesli** for an exact cross-platform YouTube Music match first, and otherwise queries **YouTube Music InnerTube** and runs **`TrackMatcher` studio-version scoring** (weighting title, artist, duration, and Official/Topic channels while rejecting `live`, `remix`, `slowed`, `reverb`, `nightcore`, `cover`, and `1 hour` / ambient loops).
-4. **Direct Plex Media Server streaming (no `yt-dlp` needed):** Set `plex_url` (e.g. `http://192.168.1.50:32400`) and `plex_token` under `[streaming]` in `local_radio.ini`, then paste `plex://playlist/<id>`, `plex://album/<id>`, `plex://artist/<id>`, `plex://track/<id>`, direct Plex server URLs, or `app.plex.tv` links into `links.txt`. The mod pulls your original lossless `.flac` / `.mp3` / `.m4a` / `.wav` / `.opus` files and cover artwork directly from your Plex server via HTTP with zero transcoding and zero `yt-dlp` needed.
-5. **Per-track album art:** Each synced track caches its album cover alongside it (`<Artist> - <Title>.jpg`) so every song displays its exact artwork live on the GTA VI radio wheel (plus playlist/album artwork as the station's default icon when no `icon.png` is present).
-
-### Playback, offline cache & optional Sabrina Listens backend
-- **Modes (`mode` in `local_radio.ini`):**
-  - `mode = auto` *(default)*: automatically uses a running [Sabrina Listens](https://github.com/hech765/sabrina-listens) backend on `backend_url` if reachable, and seamlessly falls back to built-in **Direct Mode** when no backend is running.
-  - `mode = direct`: always uses built-in zero-server Direct Mode (skips checking `backend_url`).
-  - `mode = sabrina`: uses only the Sabrina Listens backend (for local/hosted server-side FLAC/transcoding).
-- **Stream-first playback & offline cache:** Stations with `links.txt` appear on the radio wheel immediately (displaying `Syncing stream...` until the first track arrives). Tracks download into `stations/<StationName>/stream_cache/` so playback starts as soon as the first song lands, and `.sabrina_synced.tsv` caches synced tracks so they play offline on future launches without re-downloading.
-- **Pause through the in-game radio:** Because tracks stream straight into GTA VI's native radio engine with zero external Spotify/music app needed, turning the car radio **OFF** in the wheel pauses streaming playlist stations (`links.txt`) at the exact second, and turning it back **ON** resumes cleanly from that exact second. Opening the **Map / Pause Menu** automatically freezes playback clocks and hides the HUD so glancing at the map never desyncs or skips tracks.
-  - Local-only folders still behave like live broadcast radio (`radio_clock = true`) by default, while `links.txt` stations default to pause-on-radio-off (`radio_clock = false`).
-  - Override globally in `local_radio.ini` (`[general]`) or per station in `station.ini` with `radio_clock = true/false` — or its inverse alias `pause_with_radio = true/false` (setting `pause_with_radio = true` is equivalent to `radio_clock = false`).
-- **Zero overhead when unused:** If no station has a `links.txt` (or `enabled = false`), no background sync thread is started and `winhttp.dll` is never loaded.
-- **Configuration (`local_radio.ini`):**
-
-```ini
-[streaming]
-enabled = true
-mode = auto           # auto (Sabrina if running, else built-in Direct Mode), direct, or sabrina
-ytdlp_path =          # optional explicit path to yt-dlp.exe (auto-detects mods/tools/yt-dlp.exe or PATH)
-plex_url =            # optional Plex Media Server URL (e.g. http://192.168.1.50:32400)
-plex_token =          # optional X-Plex-Token for Plex links (pulls original FLAC/MP3/M4A directly)
-backend_url = http://127.0.0.1:8000
-format = mp3          # mp3, flac, m4a, aac, original (Sabrina backend)
-quality = 320         # 320, 256, or 192 (Sabrina backend mp3)
-max_tracks_per_link = 50
-session_id =          # optional X-Chords-Session (Sabrina backend; auto-generated if empty)
-```
-
-Press `F9` in-game after editing `links.txt` to trigger a live resync without restarting.
-
-## Radio Wheel Ordering
-
-By default (`wheel_order = alphabetical` under `[general]` in `local_radio.ini`), your custom stations are inserted **alphabetically (A→Z)** alongside GTA VI's built-in stations on the radio wheel instead of all clustering next to VCRR:
+Edit `local_radio.ini` next to `local_radio.asi`:
 
 ```ini
 [general]
+stations_dir = stations
+shuffle = true
+radio_clock = true
+remember_position = true
+album_art = true
+show_hud = true
+hot_reload = true
+hud_x = 0.50
+hud_y = 0.285
 # alphabetical (default), first, last, or default
 wheel_order = alphabetical
+
+[audio]
+volume = 1.0
+normalize_lufs = true
+target_lufs = -14.0
+
+[controls]
+next_key = End
+prev_key = Home
+pause_key = Pause
+vol_up_key = =
+vol_down_key = -
+rescan_key = F9
+controller_wheel_skip = true
+
+[streaming]
+enabled = true
+mode = auto           # auto, direct, or sabrina
+ytdlp_path =          # optional explicit path to yt-dlp.exe
+plex_url =            # optional Plex server URL (e.g. http://192.168.1.50:32400)
+plex_token =          # optional X-Plex-Token
+backend_url = http://127.0.0.1:8000
+format = mp3
+quality = 320
+max_tracks_per_link = 50
+session_id =
 ```
 
-You can also pin any individual station to an exact 1-based slot on the wheel by adding `order = 1` (or `order = 2`, etc.) to that station's `station.ini`.
+**What hot-reloads safely while in-game (`hot_reload = true` or `F9`):**
+- Global: `volume`, `normalize_lufs`, `target_lufs`, `shuffle`, `radio_clock` / `pause_with_radio`, `remember_position`, `album_art`, `show_hud`, `hud_x`, `hud_y`, `hot_reload`, and all `[controls]` keybindings.
+- Per-station (`station.ini`): `shuffle`, `volume`, `radio_clock` / `pause_with_radio`.
+- Track list changes (adding/removing audio files inside existing station folders) reload when pressing `F9`.
+
+**What requires a game restart:**
+- Changing `stations_dir` or `wheel_order`, adding/removing station folders, changing a station's `order=` slot, or re-initializing engine hooks.
+
+---
 
 ## Controls
 
-All bindings can be changed in `local_radio.ini`. When you open the radio wheel on a custom station, a frameless native-style **song progress bar** (`M:SS` elapsed / total) and **volume bar** appear directly underneath the radio wheel (`show_hud = true`, adjustable with `hud_x` / `hud_y`). Adjusting volume while driving displays only the minimal single-row volume bar, and opening the Map / Pause Menu hides the overlay automatically.
+| Action | Keyboard | Controller (hold D-pad Left) |
+| :--- | :--- | :--- |
+| Next track | `End` | `B` |
+| Previous track | `Home` | `X` |
+| Play / Pause | `Pause` | `RS` |
+| Volume Up / Down (hold to slide) | `=` / `-` | `Y` / `LS` |
+| Rescan folders & reload config | `F9` | — |
 
-- Next / previous song: `End` / `Home` (controller: hold D-pad Left + `B` / `X`)
-- Play / pause: `Pause` (controller: hold D-pad Left + `RS`)
-- Volume up / down: `=` / `-` — hold to slide smoothly (controller: hold D-pad Left + `Y` / `LS`)
-- Rescan folders without restarting: `F9`
+---
 
-## Performance & Footprint
+## Building from Source (Windows x64)
 
-Designed to have effectively **zero FPS impact** compared to running the unmodded game:
-
-- **GPU / Render:** No raw D3D12/Present hooks (never conflicts with DLSS or Frame Generation). On **VISE** (`enable_overlay = true`), the progress & volume bars draw right inside the game frame via VISE's native UI bridge (so Game Bar, ShadowPlay, and OBS Game Capture record them cleanly). On **VODKA / Larp / LMB**, the frameless overlay runs Per-Monitor HiDPI-aware (1:1 crisp rendering on 1440p/1600p/4K displays) and stays hidden (`SW_HIDE`, 0% GPU) during gameplay until the radio wheel opens or volume changes.
-- **CPU:** ~0% when idle (the single decoder thread sleeps on a condition variable when you aren't listening to a custom station), and < 0.2% on modern CPUs while actively decoding at below-normal thread priority. The audio mixer hook is lock-free with zero allocations or syscalls.
-- **Memory & VRAM:** ~4–10 MB RAM total (2.2 MB `.asi`, 256 KB lock-free ring buffer, 256 KB per station icon, and a lazily allocated, capped 8 MB 32-slot LRU album cover pool).
-
-## Building
-
-Written in C++20 (x86_64) using `miniaudio`, `stb_vorbis`, `stb_image`, and Windows Media Foundation. Statically linked into a single `.asi` so it only imports standard Windows DLLs.
-
-Build with MSYS2 `mingw64` (`C:\msys64\mingw64\bin\g++.exe`):
+### Option A: `build.ps1` (Auto-detects MSVC 2022/2019 or MSYS2 MinGW-w64)
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\build.ps1 -Package
+# Auto-detect toolchain (prefers MSVC x64 if installed, else MSYS2 mingw64)
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+
+# Force a specific toolchain and package release ZIP + SHA256SUMS.txt
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -Toolchain msvc -Package
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -Toolchain mingw -Package
 ```
 
-## License
+Outputs are written to reproducible paths:
+- Plugin: `build/release/local_radio.asi`
+- Unit tests: `build/tests/test_core.exe`
+- Release bundle (`-Package`): `build/release/GTA6-Local-Radio.zip` & `build/release/SHA256SUMS.txt`
 
-MIT. See [LICENSE](LICENSE). Not affiliated with Rockstar Games or Take-Two Interactive.
+### Option B: CMake + MSVC x64
+
+```powershell
+cmake -S . -B build -A x64 -DLR_BUILD_TESTS=ON -DLR_STATIC_RUNTIME=ON
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
+```
+
+Both build paths compile C++20 statically with bundled single-header libraries (`third_party/miniaudio.h`, `third_party/stb_image.h`, `third_party/stb_vorbis.c`) and Windows system DLLs only.
+
+A CI workflow is included at [`.github/workflows/build.yml`](.github/workflows/build.yml) to verify MSVC x64 builds and run unit tests on `windows-latest`.
+
+---
+
+## Troubleshooting
+
+1. **Check `radio.log` first** (in `plugins/` on VISE or `mods/` on other runners). Previous runs are automatically rotated to `radio.log.1`–`radio.log.3`. Look for:
+   - `summary:` — confirms station count, total tracks, ring buffer size, normalization, and hot-reload status.
+   - `[WARN]` / `[ERROR]` — flags corrupt/unplayable audio files, oversized/invalid icons, unsafe paths, decoder HRESULTs, or ring buffer underruns.
+2. **Station doesn't show up on the wheel:**
+   - Ensure audio files are inside a **subfolder** of `stations/` (or directly in `stations/` with no subfolders), use supported extensions, and aren't symlinks pointing outside `stations/`.
+   - Maximum of 32 stations.
+3. **"No playable tracks" / station stalled:**
+   - Happens after every track in that station failed to open or decoded 0 frames. Replace or fix the files (check `radio.log` for exact filenames and Media Foundation `HRESULT` codes) and press `F9` to retry.
+4. **Audio stutters on slow drives:**
+   - Look for `audio: ring buffer underrun count increased` in `radio.log`. First-time LUFS scanning runs once per track and caches results in `loudness_cache.tsv`; you can also set `normalize_lufs = false` under `[audio]` to disable loudness probing.
+5. **Streaming links (`links.txt`) not syncing:**
+   - Check that `streaming.enabled = true` and `yt-dlp.exe` is available under `tools/yt-dlp/yt-dlp.exe` (or on `PATH`). Local-only folders never touch the network.
+6. **Hooks fail to install / WavePlayer mismatch:**
+   - This mod targets **GTA VI Xbox Series v1.0.2.1**. Another radio mod hooking the same WavePlayer vtable slot will cause `WavePlayer vtable slot 0 mismatch` in `radio.log`; remove conflicting radio mods and relaunch.
+7. **On VISE, overlay doesn't record in OBS / Game Bar:**
+   - Make sure `enable_overlay = true` is enabled in VISE and `show_hud = true` is set in `local_radio.ini`.
+
+---
+
+## Credits & License
+
+- **Upstream project:** [hech765/GTA6-Local-Radio-Mod](https://github.com/hech765/GTA6-Local-Radio-Mod) (MIT License)
+- **Bundled libraries:** `miniaudio`, `stb_image`, `stb_vorbis`
+- **License:** MIT — see [LICENSE](LICENSE). Not affiliated with Rockstar Games or Take-Two Interactive.

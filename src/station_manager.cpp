@@ -172,6 +172,7 @@ void StationManager::ensure_default_files() {
               << "remember_position = true\n"
               << "album_art = true\n"
               << "show_hud = true\n"
+              << "hot_reload = true\n"
               << "hud_x = 0.50\n"
               << "hud_y = 0.285\n"
               << "# Radio wheel placement for custom stations: alphabetical, first, last, or default\n"
@@ -228,10 +229,20 @@ void StationManager::ensure_default_files() {
 }
 
 void StationManager::load_config() {
-    auto ini = parse_ini(base_dir_ / "local_radio.ini");
+    auto ini_path = base_dir_ / "local_radio.ini";
+    std::error_code ec;
+    global_ini_mtime_ = std::filesystem::last_write_time(ini_path, ec);
+    if (ec) global_ini_mtime_ = {};
+
+    auto ini = parse_ini(ini_path);
     std::string dir_str = parse_str(ini, "general.stations_dir", "stations");
-    std::filesystem::path p = std::filesystem::path(utf8_to_wide(dir_str));
-    cfg_.stations_dir = p.is_absolute() ? p : (base_dir_ / p);
+    auto resolved_dir = safe_resolve_path(base_dir_, dir_str, true);
+    if (resolved_dir.empty()) {
+        Logger::warn("config: unsafe or invalid stations_dir '%s'; falling back to 'stations'", dir_str.c_str());
+        cfg_.stations_dir = (base_dir_ / "stations").lexically_normal();
+    } else {
+        cfg_.stations_dir = resolved_dir;
+    }
     cfg_.shuffle = parse_bool(ini, "general.shuffle", true);
     cfg_.radio_clock = parse_bool(ini, "general.radio_clock", true);
     if (ini.find("general.pause_with_radio") != ini.end()) {
@@ -240,6 +251,7 @@ void StationManager::load_config() {
     cfg_.remember_position = parse_bool(ini, "general.remember_position", true);
     cfg_.album_art = parse_bool(ini, "general.album_art", true);
     cfg_.show_hud = parse_bool(ini, "general.show_hud", true);
+    cfg_.hot_reload = parse_bool(ini, "general.hot_reload", true);
     cfg_.hud_x = parse_float(ini, "general.hud_x", 0.50f, 0.10f, 0.90f);
     cfg_.hud_y = parse_float(ini, "general.hud_y", 0.285f, 0.05f, 0.90f);
     {
@@ -280,6 +292,7 @@ void StationManager::load_config() {
 }
 
 void StationManager::scan_station_tracks(StationData& st, bool preserve_current) {
+    constexpr size_t kMaxTracksPerStation = 4096;
     std::filesystem::path prev_path;
     if (preserve_current && !st.order.empty() && st.order_pos < st.order.size()) {
         prev_path = st.tracks[st.order[st.order_pos]].path;
@@ -287,18 +300,33 @@ void StationManager::scan_station_tracks(StationData& st, bool preserve_current)
 
     std::vector<std::filesystem::path> found;
     std::error_code ec;
-    for (auto it = std::filesystem::recursive_directory_iterator(
-             st.dir, std::filesystem::directory_options::skip_permission_denied, ec);
-         it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-        if (ec) { ec.clear(); continue; }
-        if (!it->is_regular_file(ec)) continue;
-        if (is_supported_audio_ext(it->path())) {
-            found.push_back(it->path().lexically_normal());
+    if (std::filesystem::is_directory(st.dir, ec) && !ec) {
+        for (auto it = std::filesystem::recursive_directory_iterator(
+                 st.dir, std::filesystem::directory_options::skip_permission_denied, ec);
+             !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            if (ec) { ec.clear(); continue; }
+            std::error_code fec;
+            if (it->is_symlink(fec)) continue;
+            if (!it->is_regular_file(fec) || fec) continue;
+            const auto& p = it->path();
+            if (!is_path_within(p, st.dir)) {
+                Logger::warn("station[%s]: skipping path outside station folder '%s'",
+                             st.id.c_str(), wide_to_utf8(p.wstring()).c_str());
+                continue;
+            }
+            if (!is_supported_audio_ext(p)) continue;
+            found.push_back(p.lexically_normal());
+            if (found.size() >= kMaxTracksPerStation) {
+                Logger::warn("station[%s]: reached max track limit (%zu); remaining files skipped",
+                             st.id.c_str(), kMaxTracksPerStation);
+                break;
+            }
         }
     }
     std::sort(found.begin(), found.end());
 
     st.tracks.clear();
+    st.decode_stalled = false;
     st.tracks.reserve(found.size());
     for (auto& fp : found) {
         TrackItem item;
@@ -391,15 +419,130 @@ void StationManager::load_state() {
 
 void StationManager::save_state() {
     if (!cfg_.remember_position) return;
-    std::ofstream f(base_dir_ / "state.ini", std::ios::trunc);
-    if (!f) return;
-    for (const auto& st : stations_) {
-        if (st.order.empty()) continue;
-        const auto& tr = st.tracks[st.order[st.order_pos]];
-        f << "[" << st.id << "]\n"
-          << "track=" << wide_to_utf8(tr.path.filename().wstring()) << "\n"
-          << "sec=" << st.elapsed_sec << "\n\n";
+    auto state_path = base_dir_ / "state.ini";
+    auto tmp_path = state_path;
+    tmp_path += L".tmp";
+    std::error_code ec;
+    {
+        std::ofstream f(tmp_path, std::ios::trunc);
+        if (!f) return;
+        for (const auto& st : stations_) {
+            if (st.order.empty()) continue;
+            const auto& tr = st.tracks[st.order[st.order_pos]];
+            f << "[" << st.id << "]\n"
+              << "track=" << wide_to_utf8(tr.path.filename().wstring()) << "\n"
+              << "sec=" << st.elapsed_sec << "\n\n";
+        }
+        if (!f.good()) {
+            f.close();
+            std::filesystem::remove(tmp_path, ec);
+            return;
+        }
     }
+    if (!MoveFileExW(tmp_path.c_str(), state_path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        std::filesystem::remove(tmp_path, ec);
+    }
+}
+
+bool StationManager::hot_reload_config_if_changed(InputPoller* input_poller, HudSnapshot* hsnap) {
+    if (!cfg_.hot_reload) return false;
+    bool reloaded = false;
+
+    // 1. Check global local_radio.ini
+    auto global_ini_path = base_dir_ / "local_radio.ini";
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(global_ini_path, ec) && !ec) {
+        auto mtime = std::filesystem::last_write_time(global_ini_path, ec);
+        if (!ec && mtime != global_ini_mtime_) {
+            global_ini_mtime_ = mtime;
+            auto ini = parse_ini(global_ini_path);
+            bool prev_show_hud = cfg_.show_hud;
+            bool prev_album_art = cfg_.album_art;
+
+            cfg_.shuffle = parse_bool(ini, "general.shuffle", cfg_.shuffle);
+            cfg_.radio_clock = parse_bool(ini, "general.radio_clock", cfg_.radio_clock);
+            if (ini.find("general.pause_with_radio") != ini.end()) {
+                cfg_.radio_clock = !parse_bool(ini, "general.pause_with_radio", !cfg_.radio_clock);
+            }
+            cfg_.remember_position = parse_bool(ini, "general.remember_position", cfg_.remember_position);
+            cfg_.album_art = parse_bool(ini, "general.album_art", cfg_.album_art);
+            cfg_.show_hud = parse_bool(ini, "general.show_hud", cfg_.show_hud);
+            cfg_.hot_reload = parse_bool(ini, "general.hot_reload", cfg_.hot_reload);
+            cfg_.hud_x = parse_float(ini, "general.hud_x", cfg_.hud_x, 0.10f, 0.90f);
+            cfg_.hud_y = parse_float(ini, "general.hud_y", cfg_.hud_y, 0.05f, 0.90f);
+            cfg_.master_volume = parse_float(ini, "audio.volume", cfg_.master_volume, 0.0f, 3.0f);
+            cfg_.normalize_lufs = parse_bool(ini, "audio.normalize_lufs", cfg_.normalize_lufs);
+            cfg_.target_lufs = parse_float(ini, "audio.target_lufs", cfg_.target_lufs, -24.0f, -8.0f);
+
+            cfg_.keys.next_vk = parse_vk_name(parse_str(ini, "controls.next_key", "End"), VK_END);
+            cfg_.keys.prev_vk = parse_vk_name(parse_str(ini, "controls.prev_key", "Home"), VK_HOME);
+            cfg_.keys.pause_vk = parse_vk_name(parse_str(ini, "controls.pause_key", "Pause"), VK_PAUSE);
+            cfg_.keys.vol_up_vk = parse_vk_name(parse_str(ini, "controls.vol_up_key", "="), VK_OEM_PLUS);
+            cfg_.keys.vol_down_vk = parse_vk_name(parse_str(ini, "controls.vol_down_key", "-"), VK_OEM_MINUS);
+            cfg_.keys.rescan_vk = parse_vk_name(parse_str(ini, "controls.rescan_key", "F9"), VK_F9);
+            cfg_.keys.controller_wheel_skip = parse_bool(ini, "controls.controller_wheel_skip", cfg_.keys.controller_wheel_skip);
+
+            if (input_poller) input_poller->set_keys(cfg_.keys);
+            if (hsnap) {
+                hsnap->enabled = cfg_.show_hud;
+                hsnap->hud_x = cfg_.hud_x;
+                hsnap->hud_y = cfg_.hud_y;
+                hsnap->key_vol_down = vk_to_label(cfg_.keys.vol_down_vk);
+                hsnap->key_vol_up   = vk_to_label(cfg_.keys.vol_up_vk);
+                hsnap->key_prev     = vk_to_label(cfg_.keys.prev_vk);
+                hsnap->key_next     = vk_to_label(cfg_.keys.next_vk);
+                hsnap->key_pause    = vk_to_label(cfg_.keys.pause_vk);
+            }
+            if (cfg_.show_hud && !prev_show_hud) hud_.start();
+            if (!cfg_.show_hud && prev_show_hud) hud_.stop();
+
+            std::lock_guard<std::mutex> lk(mu_);
+            if (active_idx_ >= 0 && active_idx_ < static_cast<int>(stations_.size())) {
+                engine::set_active_audio_station(active_idx_, cfg_.master_volume * stations_[active_idx_].volume);
+                if (!cfg_.album_art && prev_album_art) {
+                    engine::set_station_cover(active_idx_, 0, {});
+                }
+            }
+            Logger::write("config: hot-reloaded local_radio.ini (vol=%.2f, norm=%d, target=%.1f LUFS, hud=%d, art=%d)",
+                          cfg_.master_volume, cfg_.normalize_lufs ? 1 : 0, cfg_.target_lufs,
+                          cfg_.show_hud ? 1 : 0, cfg_.album_art ? 1 : 0);
+            reloaded = true;
+        }
+    }
+
+    // 2. Check per-station station.ini files
+    std::lock_guard<std::mutex> lk(mu_);
+    for (int i = 0; i < static_cast<int>(stations_.size()); ++i) {
+        auto& st = stations_[i];
+        auto st_ini_path = st.dir / "station.ini";
+        ec.clear();
+        if (!std::filesystem::is_regular_file(st_ini_path, ec) || ec) continue;
+        auto mtime = std::filesystem::last_write_time(st_ini_path, ec);
+        if (ec || mtime == st.ini_mtime) continue;
+        st.ini_mtime = mtime;
+
+        auto st_ini = parse_ini(st_ini_path);
+        bool prev_shuffle = st.shuffle;
+        st.shuffle = parse_bool(st_ini, "shuffle", cfg_.shuffle);
+        st.volume = parse_float(st_ini, "volume", 1.0f, 0.0f, 3.0f);
+        st.radio_clock = st.has_stream_links ? false : cfg_.radio_clock;
+        if (st_ini.find("radio_clock") != st_ini.end()) {
+            st.radio_clock = parse_bool(st_ini, "radio_clock", st.radio_clock);
+        }
+        if (st_ini.find("pause_with_radio") != st_ini.end()) {
+            st.radio_clock = !parse_bool(st_ini, "pause_with_radio", !st.radio_clock);
+        }
+        if (st.shuffle != prev_shuffle) {
+            rebuild_play_order(st, true);
+        }
+        if (i == active_idx_) {
+            engine::set_active_audio_station(i, cfg_.master_volume * st.volume);
+        }
+        Logger::write("config: hot-reloaded station[%d] '%s' station.ini (shuffle=%d, radio_clock=%d, vol=%.2f)",
+                      i, st.name.c_str(), st.shuffle ? 1 : 0, st.radio_clock ? 1 : 0, st.volume);
+        reloaded = true;
+    }
+    return reloaded;
 }
 
 std::vector<engine::StationInit> StationManager::initialize() {
@@ -410,18 +553,32 @@ std::vector<engine::StationInit> StationManager::initialize() {
     stations_.clear();
     std::vector<std::filesystem::path> dirs;
     std::error_code ec;
-    if (std::filesystem::is_directory(cfg_.stations_dir, ec)) {
-        for (const auto& entry : std::filesystem::directory_iterator(cfg_.stations_dir, ec)) {
-            if (entry.is_directory(ec)) dirs.push_back(entry.path());
+    if (std::filesystem::is_directory(cfg_.stations_dir, ec) && !ec) {
+        for (auto it = std::filesystem::directory_iterator(
+                 cfg_.stations_dir, std::filesystem::directory_options::skip_permission_denied, ec);
+             !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+            if (ec) { ec.clear(); continue; }
+            std::error_code dec;
+            if (it->is_symlink(dec)) continue;
+            if (!it->is_directory(dec) || dec) continue;
+            auto fname = it->path().filename();
+            if (fname.empty() || fname == L"." || fname == L"..") continue;
+            if (!is_path_within(it->path(), cfg_.stations_dir)) continue;
+            dirs.push_back(it->path().lexically_normal());
         }
     }
     std::sort(dirs.begin(), dirs.end());
 
     // If user put audio files (or links.txt) directly in stations\ with no subfolders, treat stations\ itself as one station
     bool has_loose = false;
-    if (dirs.empty() && std::filesystem::is_directory(cfg_.stations_dir, ec)) {
-        for (const auto& entry : std::filesystem::directory_iterator(cfg_.stations_dir, ec)) {
-            if (entry.is_regular_file(ec) && is_supported_audio_ext(entry.path())) {
+    ec.clear();
+    if (dirs.empty() && std::filesystem::is_directory(cfg_.stations_dir, ec) && !ec) {
+        for (auto it = std::filesystem::directory_iterator(
+                 cfg_.stations_dir, std::filesystem::directory_options::skip_permission_denied, ec);
+             !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+            if (ec) { ec.clear(); continue; }
+            std::error_code fec;
+            if (it->is_regular_file(fec) && !fec && is_supported_audio_ext(it->path())) {
                 has_loose = true;
                 break;
             }
@@ -435,9 +592,13 @@ std::vector<engine::StationInit> StationManager::initialize() {
     auto now = std::chrono::steady_clock::now();
     std::vector<engine::StationInit> init_list;
     bool any_stream_station = false;
+    size_t total_tracks = 0;
 
     for (const auto& d : dirs) {
-        if (static_cast<int>(stations_.size()) >= kMaxStations) break;
+        if (static_cast<int>(stations_.size()) >= kMaxStations) {
+            Logger::warn("station: reached max station limit (%d); extra folders skipped", kMaxStations);
+            break;
+        }
         StationData st;
         st.dir = d;
         st.id = wide_to_utf8(d.filename().wstring());
@@ -446,7 +607,11 @@ std::vector<engine::StationInit> StationManager::initialize() {
         st.volume = 1.0f;
         st.last_clock_update = now;
 
-        auto st_ini = parse_ini(d / "station.ini");
+        auto st_ini_path = d / "station.ini";
+        std::error_code mt_ec;
+        st.ini_mtime = std::filesystem::last_write_time(st_ini_path, mt_ec);
+        if (mt_ec) st.ini_mtime = {};
+        auto st_ini = parse_ini(st_ini_path);
         st.name = parse_str(st_ini, "name", st.name);
         st.shuffle = parse_bool(st_ini, "shuffle", st.shuffle);
         st.volume = parse_float(st_ini, "volume", 1.0f, 0.0f, 3.0f);
@@ -480,6 +645,7 @@ std::vector<engine::StationInit> StationManager::initialize() {
                       idx, st.name.c_str(), st.tracks.size(),
                       st.has_stream_links ? ", streaming" : "",
                       st.shuffle ? 1 : 0, st.radio_clock ? 1 : 0, st.volume);
+        total_tracks += st.tracks.size();
         stations_.push_back(std::move(st));
         init_list.push_back(std::move(init));
     }
@@ -490,9 +656,15 @@ std::vector<engine::StationInit> StationManager::initialize() {
     }
 
     load_state();
+    Logger::write("summary: %zu station(s), %zu total track(s), dir='%s', ring=%zu frames (%.0f ms), norm=%d (%.1f LUFS), hot_reload=%d",
+                  stations_.size(), total_tracks,
+                  wide_to_utf8(cfg_.stations_dir.wstring()).c_str(),
+                  ring_.capacity(),
+                  (static_cast<double>(ring_.capacity()) / static_cast<double>(kSampleRate)) * 1000.0,
+                  cfg_.normalize_lufs ? 1 : 0, cfg_.target_lufs, cfg_.hot_reload ? 1 : 0);
     if (stations_.empty()) {
-        Logger::write("station: no stations with audio files or links.txt found in '%s'",
-                      wide_to_utf8(cfg_.stations_dir.wstring()).c_str());
+        Logger::warn("station: no stations with audio files or links.txt found in '%s'",
+                     wide_to_utf8(cfg_.stations_dir.wstring()).c_str());
     }
     return init_list;
 }
@@ -540,6 +712,7 @@ void StationManager::on_track_ready(int station_idx, const std::filesystem::path
             st.order.push_back(new_track_idx);
             st.order_pos = 0;
             st.elapsed_sec = 0.0;
+            st.decode_stalled = false;
             st.last_clock_update = std::chrono::steady_clock::now();
             if (station_idx == active_idx_) {
                 need_seek_ = false;
@@ -547,17 +720,20 @@ void StationManager::on_track_ready(int station_idx, const std::filesystem::path
                 ++command_gen_;
             }
             publish_now_playing(station_idx);
-        } else if (!st.shuffle) {
-            st.order.push_back(new_track_idx);
         } else {
-            // Insert randomly after the currently playing track so order_pos stays undisturbed
-            const size_t lo = std::min(st.order_pos + 1, st.order.size());
-            const size_t hi = st.order.size();
-            std::random_device rd;
-            std::mt19937 rng(rd() ^ joaat(st.id) ^ static_cast<uint32_t>(new_track_idx));
-            std::uniform_int_distribution<size_t> dist(lo, hi);
-            const size_t insert_pos = dist(rng);
-            st.order.insert(st.order.begin() + static_cast<std::ptrdiff_t>(insert_pos), new_track_idx);
+            st.decode_stalled = false;
+            if (!st.shuffle) {
+                st.order.push_back(new_track_idx);
+            } else {
+                // Insert randomly after the currently playing track so order_pos stays undisturbed
+                const size_t lo = std::min(st.order_pos + 1, st.order.size());
+                const size_t hi = st.order.size();
+                std::random_device rd;
+                std::mt19937 rng(rd() ^ joaat(st.id) ^ static_cast<uint32_t>(new_track_idx));
+                std::uniform_int_distribution<size_t> dist(lo, hi);
+                const size_t insert_pos = dist(rng);
+                st.order.insert(st.order.begin() + static_cast<std::ptrdiff_t>(insert_pos), new_track_idx);
+            }
         }
 
         Logger::write("stream: [%d] '%s' track ready: '%s' (%zu tracks)",
@@ -714,6 +890,7 @@ void StationManager::switch_to_station(int idx) {
 
     if (idx >= 0 && idx < static_cast<int>(stations_.size())) {
         auto& st = stations_[idx];
+        st.decode_stalled = false;
         advance_radio_clock(st, now);
         need_seek_ = true;
         seek_target_sec_ = st.elapsed_sec;
@@ -794,6 +971,7 @@ void StationManager::handle_control_action(ControlAction act, int tuned_idx, boo
             st.order_pos = (st.order_pos + 1) % st.order.size();
             st.elapsed_sec = 0.0;
             st.paused = false;
+            st.decode_stalled = false;
             need_seek_ = false;
             ring_.request_flush();
             ++command_gen_;
@@ -809,6 +987,7 @@ void StationManager::handle_control_action(ControlAction act, int tuned_idx, boo
                 st.elapsed_sec = 0.0;
             }
             st.paused = false;
+            st.decode_stalled = false;
             need_seek_ = false;
             ring_.request_flush();
             ++command_gen_;
@@ -818,6 +997,7 @@ void StationManager::handle_control_action(ControlAction act, int tuned_idx, boo
 
         case ControlAction::PlayPause:
             st.paused = !st.paused;
+            if (!st.paused) st.decode_stalled = false;
             st.last_clock_update = std::chrono::steady_clock::now();
             if (st.paused) ring_.request_flush();
             out_bump_toast = true;
@@ -833,6 +1013,8 @@ void StationManager::control_loop() {
     InputPoller input(cfg_.keys);
     int icon_ticks = 0;
     uint64_t toast_seq = 0;
+    ULONGLONG last_reload_check_ms = GetTickCount64();
+    uint64_t last_logged_underruns = 0;
 
     HudSnapshot hsnap;
     hsnap.enabled = cfg_.show_hud;
@@ -873,8 +1055,27 @@ void StationManager::control_loop() {
         bool bump_toast = false;
         ControlAction act = input.poll();
         if (act != ControlAction::None) {
+            if (act == ControlAction::Rescan) {
+                // Force config reload alongside track rescan
+                global_ini_mtime_ = {};
+                hot_reload_config_if_changed(&input, &hsnap);
+            }
             handle_control_action(act, tuned_idx, bump_toast);
             if (bump_toast) ++toast_seq;
+        }
+
+        // Periodic safe config hot-reload & ring-buffer underrun diagnostic check (~2s interval)
+        ULONGLONG now_ms = GetTickCount64();
+        if (now_ms - last_reload_check_ms >= 2000) {
+            last_reload_check_ms = now_ms;
+            hot_reload_config_if_changed(&input, &hsnap);
+            uint64_t ur = ring_.underrun_count();
+            if (ur > last_logged_underruns) {
+                Logger::warn("audio: ring buffer underrun count increased (%llu -> %llu)",
+                             static_cast<unsigned long long>(last_logged_underruns),
+                             static_cast<unsigned long long>(ur));
+                last_logged_underruns = ur;
+            }
         }
 
         // Update native-style Radio Wheel Progress & Volume HUD
@@ -954,13 +1155,16 @@ void StationManager::decoder_loop() {
 
     AudioDecoder dec;
     SoftLimiter limiter;
-    std::vector<float> chunk(1024 * 2);
+    constexpr size_t kDecodeChunkFrames = 2048;
+    std::vector<float> chunk(kDecodeChunkFrames * 2);
 
     uint64_t local_gen = ~0ULL;
     int open_station = -1;
     size_t open_track = SIZE_MAX;
     float track_gain = 1.0f;
     size_t frames_decoded_this_track = 0;
+    size_t consecutive_failures = 0;
+    int failure_station = -1;
 
     while (running_.load(std::memory_order_relaxed)) {
         int cur_station = -1;
@@ -979,7 +1183,7 @@ void StationManager::decoder_loop() {
                 if (!running_.load(std::memory_order_relaxed)) return true;
                 if (active_idx_ < 0 || active_idx_ >= static_cast<int>(stations_.size())) return false;
                 const auto& st = stations_[active_idx_];
-                return !st.paused && !st.order.empty();
+                return !st.paused && !st.decode_stalled && !st.order.empty();
             });
             if (!running_.load(std::memory_order_relaxed)) break;
 
@@ -995,6 +1199,11 @@ void StationManager::decoder_loop() {
             want_seek = need_seek_;
             seek_sec = seek_target_sec_;
             need_seek_ = false;
+        }
+
+        if (failure_station != cur_station) {
+            failure_station = cur_station;
+            consecutive_failures = 0;
         }
 
         if (paused || cur_station < 0) {
@@ -1014,13 +1223,24 @@ void StationManager::decoder_loop() {
             frames_decoded_this_track = 0;
 
             if (!dec.open(track_path)) {
-                Logger::write("decoder: failed to open '%s', skipping", wide_to_utf8(track_path.wstring()).c_str());
+                ++consecutive_failures;
+                Logger::error("decoder: failed to open '%s', skipping (failure %zu)",
+                              wide_to_utf8(track_path.wstring()).c_str(), consecutive_failures);
                 std::lock_guard<std::mutex> lk(mu_);
                 if (cur_station == active_idx_ && !stations_[cur_station].order.empty()) {
-                    stations_[cur_station].order_pos = (stations_[cur_station].order_pos + 1) % stations_[cur_station].order.size();
-                    stations_[cur_station].elapsed_sec = 0.0;
-                    ++command_gen_;
-                    publish_now_playing(cur_station);
+                    auto& st = stations_[cur_station];
+                    if (consecutive_failures >= st.tracks.size()) {
+                        st.decode_stalled = true;
+                        Logger::error("decoder: all %zu track(s) in station '%s' failed; stalling until skip or F9 rescan",
+                                      st.tracks.size(), st.name.c_str());
+                        engine::set_station_song(cur_station, "No playable tracks", st.name);
+                        consecutive_failures = 0;
+                    } else {
+                        st.order_pos = (st.order_pos + 1) % st.order.size();
+                        st.elapsed_sec = 0.0;
+                        ++command_gen_;
+                        publish_now_playing(cur_station);
+                    }
                 }
                 Sleep(50);
                 continue;
@@ -1098,17 +1318,18 @@ void StationManager::decoder_loop() {
             }
         }
 
-        // Throttle producer when ring buffer is >= 75% full (~512 ms buffered)
+        // Throttle producer when ring buffer is >= 75% full (~1.02 s buffered)
         if (ring_.available() > (ring_.capacity() * 3) / 4) {
             Sleep(8);
             continue;
         }
 
-        size_t got = dec.read_frames(chunk.data(), 1024);
+        size_t got = dec.read_frames(chunk.data(), kDecodeChunkFrames);
         if (got == 0) {
             if (frames_decoded_this_track == 0) {
-                Logger::write("decoder: '%s' produced 0 audio frames, skipping",
-                              wide_to_utf8(track_path.filename().wstring()).c_str());
+                ++consecutive_failures;
+                Logger::error("decoder: '%s' produced 0 audio frames, skipping (failure %zu)",
+                              wide_to_utf8(track_path.filename().wstring()).c_str(), consecutive_failures);
                 Sleep(120);
             }
             // Track finished -> advance to next track seamlessly
@@ -1117,14 +1338,23 @@ void StationManager::decoder_loop() {
             std::lock_guard<std::mutex> lk(mu_);
             if (cur_station == active_idx_ && cur_gen == command_gen_ && !stations_[cur_station].order.empty()) {
                 auto& st = stations_[cur_station];
-                st.order_pos = (st.order_pos + 1) % st.order.size();
-                st.elapsed_sec = 0.0;
-                st.last_clock_update = std::chrono::steady_clock::now();
-                ++command_gen_;
-                publish_now_playing(cur_station);
+                if (frames_decoded_this_track == 0 && consecutive_failures >= st.tracks.size()) {
+                    st.decode_stalled = true;
+                    Logger::error("decoder: all %zu track(s) in station '%s' failed; stalling until skip or F9 rescan",
+                                  st.tracks.size(), st.name.c_str());
+                    engine::set_station_song(cur_station, "No playable tracks", st.name);
+                    consecutive_failures = 0;
+                } else {
+                    st.order_pos = (st.order_pos + 1) % st.order.size();
+                    st.elapsed_sec = 0.0;
+                    st.last_clock_update = std::chrono::steady_clock::now();
+                    ++command_gen_;
+                    publish_now_playing(cur_station);
+                }
             }
             continue;
         }
+        consecutive_failures = 0;
         frames_decoded_this_track += got;
 
         limiter.process(chunk.data(), got, track_gain);

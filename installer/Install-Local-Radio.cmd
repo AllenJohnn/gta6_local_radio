@@ -19,7 +19,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $script:DragTarget = $DragTarget
-$Repo = 'hech765/GTA6-Local-Radio-Mod'
+$Repo = 'AllenJohnn/gta6_local_radio'
 $AsiName = 'local_radio.asi'
 $RunnerMarkers = @(
     'vodka.exe', 'vodka-launcher.exe',
@@ -586,7 +586,7 @@ function Do-Uninstall {
     }
     try {
         Remove-Item -LiteralPath $destAsi -Force
-        foreach ($extra in @('local_radio.log', 'local_radio_presync.log', 'loudness_cache.tsv', 'state.ini')) {
+        foreach ($extra in @('radio.log', 'radio.log.1', 'radio.log.2', 'radio.log.3', 'radio_presync.log', 'local_radio.log', 'local_radio_presync.log', 'loudness_cache.tsv', 'state.ini')) {
             $p = Join-Path $targetDir $extra
             if (Test-Path -LiteralPath $p -PathType Leaf) {
                 Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue

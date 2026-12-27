@@ -1,15 +1,22 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 
 namespace lr {
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324) // structure padded due to cache-line alignas(64)
+#endif
+
 // Single-producer, single-consumer lock-free stereo f32 ring buffer.
-// Capacity must be a power of 2 frames. 32768 frames @ 48 kHz = ~682 ms (~256 KB).
-template <size_t CapacityFrames = 32768>
+// Capacity must be a power of 2 frames. 65536 frames @ 48 kHz = ~1.365 s (~512 KB).
+template <size_t CapacityFrames = 65536>
 class StereoRingBuffer {
     static_assert((CapacityFrames & (CapacityFrames - 1)) == 0, "CapacityFrames must be power of 2");
     static constexpr size_t kMask = CapacityFrames - 1;
@@ -27,7 +34,7 @@ public:
         if (to_write == 0) return 0;
 
         const size_t start = w & kMask;
-        const size_t first = std::min(to_write, CapacityFrames - start);
+        const size_t first = (std::min)(to_write, CapacityFrames - start);
         std::memcpy(&buf_[start * 2], interleaved, first * 2 * sizeof(float));
         const size_t second = to_write - first;
         if (second > 0) {
@@ -66,6 +73,9 @@ public:
         }
 
         if (avail < frames) {
+            if (primed_) {
+                underruns_.fetch_add(1, std::memory_order_relaxed);
+            }
             primed_ = false;
             std::memset(out_l, 0, frames * sizeof(float));
             std::memset(out_r, 0, frames * sizeof(float));
@@ -73,10 +83,13 @@ public:
             return false;
         }
 
+        const float safe_gain = (std::isfinite(gain) && gain >= 0.0f) ? gain : 0.0f;
         for (size_t i = 0; i < frames; ++i) {
             const size_t idx = ((r + i) & kMask) * 2;
-            const float l = buf_[idx] * gain;
-            const float rr = buf_[idx + 1] * gain;
+            const float raw_l = buf_[idx];
+            const float raw_r = buf_[idx + 1];
+            const float l = (std::isfinite(raw_l) ? raw_l : 0.0f) * safe_gain;
+            const float rr = (std::isfinite(raw_r) ? raw_r : 0.0f) * safe_gain;
             out_l[i] = l;
             out_r[i] = rr;
             out_mono[i] = (l + rr) * 0.5f;
@@ -96,6 +109,11 @@ public:
         return write_pos_.load(std::memory_order_relaxed) - read_pos_.load(std::memory_order_acquire);
     }
 
+    // Diagnostic counter of buffer underruns while actively primed.
+    uint64_t underrun_count() const noexcept {
+        return underruns_.load(std::memory_order_relaxed);
+    }
+
     static constexpr size_t capacity() noexcept { return CapacityFrames; }
 
 private:
@@ -103,8 +121,13 @@ private:
     alignas(64) std::atomic<uint32_t> write_pos_{0};
     alignas(64) std::atomic<uint32_t> read_pos_{0};
     alignas(64) std::atomic<uint32_t> flush_gen_{0};
+    std::atomic<uint64_t> underruns_{0};
     uint32_t seen_gen_{0};
     bool primed_{false};
 };
+
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 } // namespace lr

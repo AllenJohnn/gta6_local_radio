@@ -1,0 +1,28 @@
+name: Build Windows x64
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure (CMake + MSVC x64)
+        run: cmake -S . -B build -A x64 -DLR_BUILD_TESTS=ON -DLR_STATIC_RUNTIME=ON
+
+      - name: Build Release
+        run: cmake --build build --config Release --parallel
+
+      - name: Run Unit Tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: local_radio-x64-windows
+          path: build/release/local_radio.asi

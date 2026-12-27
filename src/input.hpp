@@ -33,6 +33,9 @@ public:
     // Supports hold-to-repeat on Volume Up/Down for smooth slider adjustment.
     ControlAction poll();
 
+    // Update active keybindings safely on hot-reload.
+    void set_keys(const ControlKeys& keys) { keys_ = keys; }
+
     // True if the most recent input activity came from an Xbox/XInput controller.
     bool using_gamepad() const { return using_gamepad_; }
 

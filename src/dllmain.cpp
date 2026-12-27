@@ -24,8 +24,8 @@ bool sleep_interruptible(int total_ms) {
 
 DWORD WINAPI boot_thread_proc(LPVOID) {
     auto dir = lr::module_dir(g_self);
-    lr::Logger::init(dir / "local_radio.log");
-    lr::Logger::write("GTA6 Local Multi-Station Radio v1.2.1 starting...");
+    lr::Logger::init(dir / "radio.log");
+    lr::Logger::write("GTA6 Local Radio v2.0.0 starting...");
 
     // Single active instance per game process
     wchar_t mname[64];
@@ -124,8 +124,8 @@ extern "C" __declspec(dllexport) int __cdecl local_radio_presync_w(const wchar_t
     std::filesystem::path dir = (mod_dir_w && *mod_dir_w)
         ? std::filesystem::path(mod_dir_w)
         : lr::module_dir(g_self);
-    lr::Logger::init(dir / "local_radio_presync.log");
-    lr::Logger::write("GTA6 Local Multi-Station Radio v1.2.1 pre-sync starting...");
+    lr::Logger::init(dir / "radio_presync.log");
+    lr::Logger::write("GTA6 Local Radio v2.0.0 pre-sync starting...");
     lr::StationManager mgr(dir);
     return mgr.presync_now();
 }

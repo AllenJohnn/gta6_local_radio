@@ -462,14 +462,18 @@ void SyncedTrackStore::load(const std::filesystem::path& tsv_path) {
 bool SyncedTrackStore::is_synced(const std::string& key, const std::filesystem::path& station_dir) const {
     auto it = entries_.find(key);
     if (it == entries_.end()) return false;
-    std::filesystem::path full = station_dir / std::filesystem::path(utf8_to_wide(it->second));
+    std::filesystem::path rel(utf8_to_wide(it->second));
+    if (rel.empty() || rel.is_absolute() || path_has_parent_ref(rel)) return false;
+    std::filesystem::path full = (station_dir / rel).lexically_normal();
+    if (!is_path_within(full, station_dir)) return false;
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(full, ec)) return false;
+    if (!std::filesystem::is_regular_file(full, ec) || ec) return false;
     auto sz = std::filesystem::file_size(full, ec);
     return !ec && sz > 0;
 }
 
 bool SyncedTrackStore::record(const std::string& key, const std::filesystem::path& rel_path) {
+    if (rel_path.empty() || rel_path.is_absolute() || path_has_parent_ref(rel_path)) return false;
     std::string clean_key = sanitize_tsv_field(key);
     std::string clean_rel = sanitize_tsv_field(wide_to_utf8(rel_path.generic_wstring()));
     if (clean_key.empty() || clean_rel.empty()) return false;

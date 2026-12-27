@@ -1,14 +1,51 @@
 # Build outputs
 build/
+out/
+obj/
+bin/
+.vs/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
 *.asi
 *.dll
 *.exe
 *.o
 *.obj
+*.lib
+*.exp
 *.pdb
+*.ilk
+*.zip
+SHA256SUMS.txt
 
 # Runtime / user data
 stations/
-local_radio.log
+radio.log
+radio.log.*
+radio_presync.log*
+local_radio.log*
+local_radio_presync.log*
+local_radio.ini
 state.ini
 loudness_cache.tsv
+*.part
+*.tmp
+
+# Large local test audio dumps
+*.mp3
+*.flac
+*.wav
+*.ogg
+*.oga
+*.m4a
+*.aac
+*.wma
+*.opus
+
+# IDE / OS noise
+.vscode/
+.idea/
+*.user
+Thumbs.db
+.DS_Store

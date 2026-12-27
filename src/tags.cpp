@@ -93,7 +93,7 @@ void parse_id3(std::ifstream& f, TrackTags& tags) {
                 char id[5] = { (char)buf[pos], (char)buf[pos + 1], (char)buf[pos + 2], (char)buf[pos + 3], 0 };
                 uint32_t fsz = (ver == 4) ? read_syncsafe(buf.data() + pos + 4) : read_be32(buf.data() + pos + 4);
                 pos += 10;
-                if (fsz == 0 || pos + fsz > got) break;
+                if (fsz == 0 || fsz > got - pos) break;
                 const uint8_t* payload = buf.data() + pos;
                 if (std::strcmp(id, "TIT2") == 0 && fsz > 1 && tags.title.empty()) {
                     tags.title = decode_id3_string(payload[0], payload + 1, fsz - 1);
@@ -139,13 +139,14 @@ void parse_id3(std::ifstream& f, TrackTags& tags) {
 void parse_vorbis_comments_block(const uint8_t* p, size_t len, TrackTags& tags) {
     if (len < 8) return;
     size_t pos = 0;
+    if (pos + 4 > len) return;
     uint32_t vendor_len = read_le32(p + pos); pos += 4;
-    if (pos + vendor_len + 4 > len) return;
+    if (vendor_len > len - pos || len - pos - vendor_len < 4) return;
     pos += vendor_len;
     uint32_t count = read_le32(p + pos); pos += 4;
     for (uint32_t i = 0; i < count && pos + 4 <= len; ++i) {
         uint32_t clen = read_le32(p + pos); pos += 4;
-        if (pos + clen > len) break;
+        if (clen > len - pos) break;
         std::string entry(reinterpret_cast<const char*>(p + pos), clen);
         pos += clen;
         size_t eq = entry.find('=');
@@ -282,6 +283,8 @@ TrackTags read_track_tags(const std::filesystem::path& file_path, const std::str
     }
 
     // Clean filename fallback ("Artist - Title.mp3" or just "Title")
+    tags.title = trim(tags.title);
+    tags.artist = trim(tags.artist);
     if (tags.title.empty() || tags.artist.empty()) {
         std::string stem = trim(wide_to_utf8(file_path.stem().wstring()));
         size_t dash = stem.find(" - ");
@@ -389,7 +392,9 @@ std::vector<uint8_t> extract_id3_cover(std::ifstream& f) {
     size_t pos = 0;
     if ((hdr[5] & 0x40) && ver >= 3 && got >= 4) {
         uint32_t ext_sz = (ver == 4) ? read_syncsafe(buf.data()) : read_be32(buf.data());
-        pos += (ver == 4) ? ext_sz : (ext_sz + 4);
+        uint32_t skip = (ver == 4) ? ext_sz : (ext_sz + 4);
+        if (skip >= got) return {};
+        pos += skip;
     }
 
     std::vector<uint8_t> fallback;
@@ -614,7 +619,9 @@ bool find_mp4_covr_in_mem(const uint8_t* p, size_t len, std::vector<uint8_t>& ou
 std::vector<uint8_t> extract_mp4_cover(std::ifstream& f) {
     // Walk top-level MP4 boxes via seekg so huge mdat boxes are skipped in O(1) without reading them.
     f.seekg(0, std::ios::end);
-    uint64_t total = static_cast<uint64_t>(f.tellg());
+    std::streamoff raw_total = f.tellg();
+    if (raw_total <= 0) return {};
+    uint64_t total = static_cast<uint64_t>(raw_total);
     f.seekg(0, std::ios::beg);
 
     uint64_t pos = 0;

@@ -142,10 +142,17 @@ std::vector<uint8_t> load_or_generate_station_icon(const std::filesystem::path& 
                                                    const std::string& station_name,
                                                    int station_index) {
     static constexpr const wchar_t* kNames[] = { L"icon.png", L"logo.png", L"icon.jpg", L"logo.jpg", L"icon.jpeg" };
+    constexpr uintmax_t kMaxIconFileBytes = 16ULL * 1024ULL * 1024ULL;
     for (const wchar_t* fname : kNames) {
         auto p = station_dir / fname;
         std::error_code ec;
-        if (!std::filesystem::is_regular_file(p, ec)) continue;
+        if (!std::filesystem::is_regular_file(p, ec) || ec) continue;
+        auto fsz = std::filesystem::file_size(p, ec);
+        if (ec || fsz == 0 || fsz > kMaxIconFileBytes) {
+            Logger::warn("icon: skipping oversized/unreadable '%s' for station '%s'",
+                         wide_to_utf8(p.filename().wstring()).c_str(), station_name.c_str());
+            continue;
+        }
         std::ifstream f(p, std::ios::binary);
         if (!f) continue;
         std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -155,6 +162,8 @@ std::vector<uint8_t> load_or_generate_station_icon(const std::filesystem::path& 
                           wide_to_utf8(p.filename().wstring()).c_str(), station_name.c_str());
             return resized;
         }
+        Logger::warn("icon: failed to decode '%s' for station '%s'; using generated badge",
+                     wide_to_utf8(p.filename().wstring()).c_str(), station_name.c_str());
     }
 
     return generate_badge(station_name, station_index);

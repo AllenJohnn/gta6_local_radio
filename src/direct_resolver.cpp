@@ -1640,8 +1640,8 @@ resolve_youtube_audio_urls_batch(const std::filesystem::path& ytdlp_exe,
         WinHandleGuard h_proc(pi.hProcess);
         WinHandleGuard h_thread(pi.hThread);
 
-        constexpr ULONGLONG kTimeoutMs = 90000;
-        constexpr size_t kMaxOutputBytes = 4 * 1024 * 1024;
+        static constexpr ULONGLONG kTimeoutMs = 90000;
+        static constexpr size_t kMaxOutputBytes = 4 * 1024 * 1024;
         ULONGLONG start_tick = GetTickCount64();
         std::string stdout_data;
         char buf[8192];

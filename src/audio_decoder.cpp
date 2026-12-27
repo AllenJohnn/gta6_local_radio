@@ -265,9 +265,21 @@ AudioDecoder::~AudioDecoder() = default;
 bool AudioDecoder::open(const std::filesystem::path& path) {
     close();
 
+    std::error_code ec;
+    if (path.empty() || !std::filesystem::is_regular_file(path, ec) || ec) {
+        Logger::warn("decoder: missing or invalid file '%s'", wide_to_utf8(path.wstring()).c_str());
+        return false;
+    }
+    auto fsize = std::filesystem::file_size(path, ec);
+    if (ec || fsize == 0) {
+        Logger::warn("decoder: empty or unreadable file '%s'", wide_to_utf8(path.wstring()).c_str());
+        return false;
+    }
+
     // 1. Try miniaudio (native WAV, MP3, FLAC, OGG/Vorbis -> 48 kHz stereo f32)
     ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, 2, kSampleRate);
-    if (ma_decoder_init_file_w(path.c_str(), &cfg, &impl_->ma) == MA_SUCCESS) {
+    ma_result ma_res = ma_decoder_init_file_w(path.c_str(), &cfg, &impl_->ma);
+    if (ma_res == MA_SUCCESS) {
         impl_->ma_init = true;
         impl_->backend = Impl::Backend::MiniAudio;
         ma_uint64 len_frames = 0;
@@ -282,10 +294,19 @@ bool AudioDecoder::open(const std::filesystem::path& path) {
     defragment_mp4_if_needed(path);
 
     auto& mf = MfApi::get();
-    if (!mf.ready) return false;
+    if (!mf.ready) {
+        Logger::warn("decoder: miniaudio failed (%d) and Media Foundation unavailable for '%s'",
+                     static_cast<int>(ma_res), wide_to_utf8(path.filename().wstring()).c_str());
+        return false;
+    }
 
     IMFSourceReader* reader = nullptr;
-    if (FAILED(mf.create_reader(path.c_str(), nullptr, &reader)) || !reader) return false;
+    HRESULT hr_open = mf.create_reader(path.c_str(), nullptr, &reader);
+    if (FAILED(hr_open) || !reader) {
+        Logger::warn("decoder: MF create_reader failed (0x%08lX) for '%s'",
+                     static_cast<unsigned long>(hr_open), wide_to_utf8(path.filename().wstring()).c_str());
+        return false;
+    }
 
     IMFMediaType* out_type = nullptr;
     if (FAILED(mf.create_media_type(&out_type)) || !out_type) {
@@ -304,6 +325,8 @@ bool AudioDecoder::open(const std::filesystem::path& path) {
     HRESULT hr = reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), nullptr, out_type);
     out_type->Release();
     if (FAILED(hr)) {
+        Logger::warn("decoder: MF SetCurrentMediaType failed (0x%08lX) for '%s'",
+                     static_cast<unsigned long>(hr), wide_to_utf8(path.filename().wstring()).c_str());
         reader->Release();
         return false;
     }
@@ -329,9 +352,9 @@ bool AudioDecoder::is_open() const { return impl_->backend != Impl::Backend::Non
 double AudioDecoder::duration_seconds() const { return impl_->duration_sec; }
 
 bool AudioDecoder::seek_seconds(double sec) {
-    if (!is_open()) return false;
+    if (!is_open() || !std::isfinite(sec)) return false;
     if (sec < 0.0) sec = 0.0;
-    if (impl_->duration_sec > 0.0 && sec >= impl_->duration_sec) {
+    if (impl_->duration_sec > 0.0 && std::isfinite(impl_->duration_sec) && sec >= impl_->duration_sec) {
         sec = std::fmod(sec, impl_->duration_sec);
     }
 
@@ -361,8 +384,15 @@ size_t AudioDecoder::read_frames(float* out_stereo, size_t max_frames) {
     if (impl_->backend == Impl::Backend::MiniAudio) {
         ma_uint64 got = 0;
         ma_result res = ma_decoder_read_pcm_frames(&impl_->ma, out_stereo, max_frames, &got);
-        if (res != MA_SUCCESS && res != MA_AT_END) return 0;
-        return static_cast<size_t>(got);
+        if (res != MA_SUCCESS && res != MA_AT_END) {
+            Logger::warn("decoder: miniaudio read error (%d)", static_cast<int>(res));
+            return 0;
+        }
+        size_t n = static_cast<size_t>(got);
+        for (size_t i = 0; i < n * 2; ++i) {
+            if (!std::isfinite(out_stereo[i])) out_stereo[i] = 0.0f;
+        }
+        return n;
     }
 
     if (impl_->backend == Impl::Backend::MediaFoundation && impl_->mf_reader) {
@@ -391,6 +421,9 @@ size_t AudioDecoder::read_frames(float* out_stereo, size_t max_frames) {
                 static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM),
                 0, nullptr, &flags, nullptr, &sample);
             if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) {
+                if (FAILED(hr)) {
+                    Logger::warn("decoder: MF ReadSample error (0x%08lX)", static_cast<unsigned long>(hr));
+                }
                 if (sample) sample->Release();
                 impl_->mf_eof = true;
                 break;
@@ -401,10 +434,14 @@ size_t AudioDecoder::read_frames(float* out_stereo, size_t max_frames) {
             if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
                 BYTE* ptr = nullptr;
                 DWORD bytes = 0;
-                if (SUCCEEDED(buf->Lock(&ptr, nullptr, &bytes)) && ptr && bytes >= 8) {
-                    size_t floats = bytes / sizeof(float);
+                constexpr DWORD kMaxMfSampleBytes = 64u * 1024u * 1024u;
+                if (SUCCEEDED(buf->Lock(&ptr, nullptr, &bytes)) && ptr && bytes >= 8 && bytes <= kMaxMfSampleBytes) {
+                    size_t floats = (bytes / (2 * sizeof(float))) * 2;
                     impl_->mf_pending.resize(floats);
                     std::memcpy(impl_->mf_pending.data(), ptr, floats * sizeof(float));
+                    for (float& s : impl_->mf_pending) {
+                        if (!std::isfinite(s)) s = 0.0f;
+                    }
                     impl_->mf_offset = 0;
                     buf->Unlock();
                 }
@@ -418,12 +455,17 @@ size_t AudioDecoder::read_frames(float* out_stereo, size_t max_frames) {
 }
 
 void SoftLimiter::process(float* interleaved_stereo, size_t frames, float pre_gain) {
+    if (!interleaved_stereo || frames == 0) return;
     constexpr float kCeiling = 0.95f;
     static const float kRelease = 1.0f - std::exp(-1.0f / (0.25f * static_cast<float>(kSampleRate)));
+    const float safe_pre = (std::isfinite(pre_gain) && pre_gain >= 0.0f) ? std::min(pre_gain, 16.0f) : 0.0f;
+    if (!std::isfinite(gain_) || gain_ <= 0.0f || gain_ > 1.0f) gain_ = 1.0f;
 
     for (size_t i = 0; i < frames; ++i) {
-        float l = interleaved_stereo[i * 2 + 0] * pre_gain;
-        float r = interleaved_stereo[i * 2 + 1] * pre_gain;
+        float raw_l = interleaved_stereo[i * 2 + 0];
+        float raw_r = interleaved_stereo[i * 2 + 1];
+        float l = (std::isfinite(raw_l) ? raw_l : 0.0f) * safe_pre;
+        float r = (std::isfinite(raw_r) ? raw_r : 0.0f) * safe_pre;
         float peak = std::max(std::fabs(l), std::fabs(r));
         float want = (peak > kCeiling) ? (kCeiling / peak) : 1.0f;
         gain_ = (want < gain_) ? want : (gain_ + (want - gain_) * kRelease);
@@ -451,10 +493,24 @@ void LoudnessCache::load(const std::filesystem::path& cache_file) {
 
 void LoudnessCache::save() {
     if (!dirty_ || file_.empty()) return;
-    std::ofstream f(file_, std::ios::trunc);
-    if (!f) return;
-    for (const auto& kv : lufs_by_key_) {
-        f << kv.first << '\t' << kv.second << '\n';
+    std::error_code ec;
+    auto tmp = file_;
+    tmp += L".tmp";
+    {
+        std::ofstream f(tmp, std::ios::trunc);
+        if (!f) return;
+        for (const auto& kv : lufs_by_key_) {
+            f << kv.first << '\t' << kv.second << '\n';
+        }
+        if (!f.good()) {
+            f.close();
+            std::filesystem::remove(tmp, ec);
+            return;
+        }
+    }
+    if (!MoveFileExW(tmp.c_str(), file_.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        std::filesystem::remove(tmp, ec);
+        return;
     }
     dirty_ = false;
 }
@@ -463,7 +519,7 @@ float LoudnessCache::get_track_gain(const std::filesystem::path& path,
                                     bool has_replaygain,
                                     float replaygain_db,
                                     float target_lufs) {
-    if (has_replaygain) {
+    if (has_replaygain && std::isfinite(replaygain_db)) {
         // ReplayGain reference is -18 LUFS
         float db = std::clamp(replaygain_db + (target_lufs + 18.0f), -12.0f, 12.0f);
         return std::pow(10.0f, db / 20.0f);
@@ -471,7 +527,10 @@ float LoudnessCache::get_track_gain(const std::filesystem::path& path,
 
     std::error_code ec;
     auto sz = std::filesystem::file_size(path, ec);
-    auto mt = std::filesystem::last_write_time(path, ec).time_since_epoch().count();
+    if (ec) return 1.0f;
+    auto mtime = std::filesystem::last_write_time(path, ec);
+    if (ec) return 1.0f;
+    auto mt = mtime.time_since_epoch().count();
     std::string key = wide_to_utf8(path.wstring()) + "|" + std::to_string(sz) + "|" + std::to_string(mt);
 
     auto it = lufs_by_key_.find(key);
@@ -535,6 +594,7 @@ bool defragment_mp4_if_needed(const std::filesystem::path& path) {
     if (ext != ".m4a" && ext != ".mp4") return false;
 
     std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) return false;
     auto fsize = std::filesystem::file_size(path, ec);
     if (ec || fsize < 64 || fsize > 128ULL * 1024ULL * 1024ULL) return false;
 
@@ -678,7 +738,8 @@ bool defragment_mp4_if_needed(const std::filesystem::path& path) {
                     cur += 4;
                 }
 
-                for (uint32_t k = 0; k < scount; ++k) {
+                constexpr size_t kMaxRemuxSamples = 4000000;
+                for (uint32_t k = 0; k < scount && sample_sizes.size() < kMaxRemuxSamples; ++k) {
                     uint32_t sdur = def_dur ? def_dur : 1024u;
                     uint32_t ssz = def_size;
                     if (flags & 0x100u) {

@@ -7,9 +7,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -134,15 +136,80 @@ inline std::array<uint8_t, 32> sha256(const uint8_t* data, size_t len) {
     return out;
 }
 
+// ---- Safe filesystem path helpers ----
+inline bool path_has_parent_ref(const std::filesystem::path& p) {
+    for (const auto& part : p) {
+        if (part == L"..") return true;
+    }
+    return false;
+}
+
+inline bool is_path_within(const std::filesystem::path& child, const std::filesystem::path& root) {
+    std::error_code ec;
+    auto norm_root = root.lexically_normal();
+    auto norm_child = child.lexically_normal();
+    if (norm_root.empty() || norm_child.empty()) return false;
+
+    // Prefer weak canonicalization when paths exist so symlinks/junctions cannot escape root.
+    auto canon_root = std::filesystem::weakly_canonical(norm_root, ec);
+    if (!ec && !canon_root.empty()) norm_root = canon_root;
+    ec.clear();
+    auto canon_child = std::filesystem::weakly_canonical(norm_child, ec);
+    if (!ec && !canon_child.empty()) norm_child = canon_child;
+
+    std::wstring wr = norm_root.wstring();
+    std::wstring wc = norm_child.wstring();
+    while (wr.size() > 1 && (wr.back() == L'\\' || wr.back() == L'/')) wr.pop_back();
+    while (wc.size() > 1 && (wc.back() == L'\\' || wc.back() == L'/')) wc.pop_back();
+    if (wr.empty() || wc.size() < wr.size()) return false;
+
+    for (size_t i = 0; i < wr.size(); ++i) {
+        wchar_t a = std::towlower(wr[i]);
+        wchar_t b = std::towlower(wc[i]);
+        if (a == L'/') a = L'\\';
+        if (b == L'/') b = L'\\';
+        if (a != b) return false;
+    }
+    if (wc.size() == wr.size()) return true;
+    return wc[wr.size()] == L'\\' || wc[wr.size()] == L'/' || wr.back() == L'\\' || wr.back() == L'/';
+}
+
+inline std::filesystem::path safe_resolve_path(const std::filesystem::path& base,
+                                               const std::string& raw,
+                                               bool allow_absolute = true) {
+    std::string cleaned = trim(raw);
+    if (cleaned.empty()) return {};
+    // Reject embedded NUL or control characters
+    for (unsigned char c : cleaned) {
+        if (c < 0x20) return {};
+    }
+    std::wstring w = utf8_to_wide(cleaned);
+    if (w.empty()) return {};
+    std::filesystem::path p(w);
+    if (p.is_absolute()) {
+        if (!allow_absolute || path_has_parent_ref(p)) return {};
+        return p.lexically_normal();
+    }
+    if (path_has_parent_ref(p)) return {};
+    std::filesystem::path resolved = (base / p).lexically_normal();
+    if (!is_path_within(resolved, base)) return {};
+    return resolved;
+}
+
 // ---- Simple flat/sectioned INI parser ----
 using IniMap = std::unordered_map<std::string, std::string>;
 
 inline IniMap parse_ini(const std::filesystem::path& path) {
     IniMap out;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) return out;
+    auto fsize = std::filesystem::file_size(path, ec);
+    if (ec || fsize > 2ULL * 1024ULL * 1024ULL) return out;
     std::ifstream f(path);
     if (!f) return out;
     std::string line, section;
-    while (std::getline(f, line)) {
+    size_t lines_read = 0;
+    while (std::getline(f, line) && lines_read++ < 16384) {
         if (line.size() >= 3 && (unsigned char)line[0] == 0xEF && (unsigned char)line[1] == 0xBB && (unsigned char)line[2] == 0xBF)
             line.erase(0, 3);
         line = trim(line);
@@ -154,6 +221,7 @@ inline IniMap parse_ini(const std::filesystem::path& path) {
         size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
         std::string key = to_lower_ascii(trim(line.substr(0, eq)));
+        if (key.empty()) continue;
         std::string val = trim(line.substr(eq + 1));
         if (val.size() >= 2 && ((val.front() == '"' && val.back() == '"') || (val.front() == '\'' && val.back() == '\''))) {
             val = val.substr(1, val.size() - 2);
@@ -164,36 +232,150 @@ inline IniMap parse_ini(const std::filesystem::path& path) {
     return out;
 }
 
-// ---- Thread-safe logger ----
+// ---- Thread-safe rotating logger (radio.log -> radio.log.1 .. radio.log.N) ----
+enum class LogLevel { Info, Warn, Error };
+
 class Logger {
 public:
-    static void init(const std::filesystem::path& log_path) {
+    static constexpr uint64_t kDefaultMaxBytes = 2ULL * 1024ULL * 1024ULL; // 2 MB
+    static constexpr int kDefaultMaxBackups = 3;
+
+    static void init(const std::filesystem::path& log_path,
+                     uint64_t max_bytes = kDefaultMaxBytes,
+                     int max_backups = kDefaultMaxBackups) {
         std::lock_guard<std::mutex> lk(mu());
-        path() = log_path;
-        std::ofstream f(log_path, std::ios::trunc);
+        try {
+            path() = log_path;
+            max_bytes_() = (max_bytes >= 4096) ? max_bytes : 4096;
+            max_backups_() = std::clamp(max_backups, 1, 10);
+            current_bytes_() = 0;
+
+            std::error_code ec;
+            if (!log_path.parent_path().empty()) {
+                std::filesystem::create_directories(log_path.parent_path(), ec);
+            }
+            // Rotate existing non-empty log so prior session errors remain inspectable
+            if (std::filesystem::is_regular_file(log_path, ec)) {
+                auto sz = std::filesystem::file_size(log_path, ec);
+                if (!ec && sz > 0) {
+                    rotate_locked();
+                }
+            }
+            std::ofstream f(log_path, std::ios::binary | std::ios::trunc);
+        } catch (...) {
+            // Never let logging throw
+        }
     }
 
     static void write(const char* fmt, ...) {
-        char buf[1024];
         va_list ap;
         va_start(ap, fmt);
-        vsnprintf(buf, sizeof(buf), fmt, ap);
+        vwrite(LogLevel::Info, fmt, ap);
         va_end(ap);
+    }
+
+    static void warn(const char* fmt, ...) {
+        va_list ap;
+        va_start(ap, fmt);
+        vwrite(LogLevel::Warn, fmt, ap);
+        va_end(ap);
+    }
+
+    static void error(const char* fmt, ...) {
+        va_list ap;
+        va_start(ap, fmt);
+        vwrite(LogLevel::Error, fmt, ap);
+        va_end(ap);
+    }
+
+    static void vwrite(LogLevel level, const char* fmt, va_list ap) {
+        char buf[1024];
+        vsnprintf(buf, sizeof(buf), fmt, ap);
+        buf[sizeof(buf) - 1] = '\0';
+
+        const char* tag = "";
+        if (level == LogLevel::Warn) tag = "[WARN] ";
+        else if (level == LogLevel::Error) tag = "[ERROR] ";
 
         std::lock_guard<std::mutex> lk(mu());
-        if (path().empty()) return;
-        std::ofstream f(path(), std::ios::app);
-        if (!f) return;
-        SYSTEMTIME st;
-        GetLocalTime(&st);
-        char ts[32];
-        snprintf(ts, sizeof(ts), "%02u:%02u:%02u.%03u ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-        f << ts << buf << "\n";
+        try {
+            if (path().empty()) return;
+
+            SYSTEMTIME st;
+            GetLocalTime(&st);
+            char ts[32];
+            snprintf(ts, sizeof(ts), "%02u:%02u:%02u.%03u ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+
+            std::string line;
+            line.reserve(std::strlen(ts) + std::strlen(tag) + std::strlen(buf) + 2);
+            line.append(ts);
+            line.append(tag);
+            line.append(buf);
+            line.push_back('\n');
+
+            if (current_bytes_() > 0 && current_bytes_() + line.size() > max_bytes_()) {
+                rotate_locked();
+            }
+
+            std::ofstream f(path(), std::ios::binary | std::ios::app);
+            if (!f) return;
+            f.write(line.data(), static_cast<std::streamsize>(line.size()));
+            if (f.good()) {
+                current_bytes_() += line.size();
+            }
+        } catch (...) {
+            // Never let logging throw
+        }
+    }
+
+    static std::filesystem::path current_path() {
+        std::lock_guard<std::mutex> lk(mu());
+        return path();
     }
 
 private:
+    static void rotate_locked() {
+        const auto& p = path();
+        const int backups = max_backups_();
+        std::error_code ec;
+
+        // Remove oldest backup
+        auto oldest = p;
+        oldest += L"." + std::to_wstring(backups);
+        std::filesystem::remove(oldest, ec);
+
+        // Shift backups up: .2 -> .3, .1 -> .2
+        for (int i = backups - 1; i >= 1; --i) {
+            auto src = p;
+            src += L"." + std::to_wstring(i);
+            auto dst = p;
+            dst += L"." + std::to_wstring(i + 1);
+            ec.clear();
+            if (std::filesystem::exists(src, ec)) {
+                ec.clear();
+                std::filesystem::rename(src, dst, ec);
+            }
+        }
+
+        // Current log -> .1
+        auto first = p;
+        first += L".1";
+        ec.clear();
+        if (std::filesystem::exists(p, ec)) {
+            ec.clear();
+            std::filesystem::rename(p, first, ec);
+            if (ec) {
+                MoveFileExW(p.c_str(), first.c_str(), MOVEFILE_REPLACE_EXISTING);
+            }
+        }
+        current_bytes_() = 0;
+    }
+
     static std::mutex& mu() { static std::mutex m; return m; }
     static std::filesystem::path& path() { static std::filesystem::path p; return p; }
+    static uint64_t& max_bytes_() { static uint64_t v = kDefaultMaxBytes; return v; }
+    static int& max_backups_() { static int v = kDefaultMaxBackups; return v; }
+    static uint64_t& current_bytes_() { static uint64_t v = 0; return v; }
 };
 
 inline void log_msg(const std::string& s) { Logger::write("%s", s.c_str()); }

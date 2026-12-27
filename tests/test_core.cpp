@@ -1,8 +1,8 @@
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #undef WIN32_LEAN_AND_MEAN
-#undef NOMINMAX
 
 #include "../src/audio_decoder.hpp"
 #include "../src/common.hpp"
@@ -24,6 +24,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -2469,6 +2470,96 @@ int maybe_run_mock_ytdlp(int argc, char** argv) {
     return -1;
 }
 
+void test_hardening_paths_logger_and_decoder() {
+    auto base = std::filesystem::temp_directory_path() / "lr_hardening_test";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    std::filesystem::create_directories(base / "stations" / "Synthwave", ec);
+
+    // 1. Safe path handling: reject traversal, accept valid subpaths
+    assert(lr::is_path_within(base / "stations" / "Synthwave" / "song.mp3", base / "stations"));
+    assert(!lr::is_path_within(base / "outside.mp3", base / "stations"));
+    assert(lr::path_has_parent_ref(std::filesystem::path("..\\evil.mp3")));
+    assert(lr::safe_resolve_path(base, "stations/Synthwave", false) == (base / "stations" / "Synthwave").lexically_normal());
+    assert(lr::safe_resolve_path(base, "../escape", false).empty());
+    assert(lr::safe_resolve_path(base, "C:\\Windows\\System32", false).empty());
+    assert(lr::safe_resolve_path(base, "bad\x01name", true).empty());
+
+    // 2. SyncedTrackStore rejects path traversal & absolute paths
+    lr::SyncedTrackStore store;
+    store.load(base / ".sabrina_synced.tsv");
+    assert(!store.record("k_bad1", "../escape.mp3"));
+    assert(!store.record("k_bad2", "C:\\Windows\\evil.mp3"));
+    assert(store.record("k_ok", "stream_cache/ok.mp3"));
+    {
+        std::filesystem::create_directories(base / "stream_cache", ec);
+        std::ofstream okf(base / "stream_cache" / "ok.mp3", std::ios::binary);
+        okf << "data";
+    }
+    assert(store.is_synced("k_ok", base));
+
+    // 3. Rotating radio.log creates backups when exceeding max_bytes
+    auto log_path = base / "radio.log";
+    lr::Logger::init(log_path, 4096, 2);
+    std::string big_line(300, 'X');
+    for (int i = 0; i < 30; ++i) {
+        lr::Logger::write("msg %02d %s", i, big_line.c_str());
+    }
+    assert(std::filesystem::exists(log_path, ec));
+    auto b1 = log_path; b1 += L".1";
+    assert(std::filesystem::exists(b1, ec));
+    // Re-init preserves previous session log as .1
+    lr::Logger::init(log_path, 4096, 2);
+    assert(std::filesystem::exists(b1, ec));
+    assert(std::filesystem::file_size(log_path, ec) == 0);
+
+    // 4. AudioDecoder gracefully rejects missing, empty, and corrupt files
+    lr::AudioDecoder dec;
+    assert(!dec.open(base / "does_not_exist.mp3"));
+    assert(!dec.is_open());
+
+    auto empty_file = base / "empty.mp3";
+    { std::ofstream f(empty_file, std::ios::binary); }
+    assert(!dec.open(empty_file));
+
+    auto corrupt_file = base / "corrupt.mp3";
+    {
+        std::ofstream f(corrupt_file, std::ios::binary);
+        f << "NOT_A_VALID_AUDIO_FILE_AT_ALL_0123456789";
+    }
+    assert(!dec.open(corrupt_file));
+    assert(!dec.seek_seconds(std::numeric_limits<double>::quiet_NaN()));
+
+    // 5. SoftLimiter & StereoRingBuffer sanitize NaN/Inf and track underruns
+    lr::SoftLimiter lim;
+    float samples[8] = {
+        std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity(),
+        -std::numeric_limits<float>::infinity(),
+        0.5f, 10.0f, -10.0f, 0.25f, -0.25f
+    };
+    lim.process(samples, 4, 2.0f);
+    for (float s : samples) {
+        assert(std::isfinite(s));
+        assert(s >= -1.0f && s <= 1.0f);
+    }
+    lim.process(samples, 4, std::numeric_limits<float>::quiet_NaN());
+    for (float s : samples) assert(s == 0.0f);
+
+    lr::StereoRingBuffer<4096> rb;
+    std::vector<float> prime(2048 * 2, 0.5f);
+    rb.push(prime.data(), 2048);
+    float l[256], r[256], m[256];
+    assert(rb.pop_planar(l, r, m, 256, std::numeric_limits<float>::quiet_NaN()));
+    assert(l[0] == 0.0f && r[0] == 0.0f && m[0] == 0.0f);
+    // Drain to trigger underrun counter
+    while (rb.pop_planar(l, r, m, 256, 1.0f)) {}
+    assert(rb.underrun_count() >= 1);
+
+    std::filesystem::remove_all(base, ec);
+    std::printf("[PASS] hardening (paths, rotating radio.log, corrupt audio, NaN/Inf, underruns)\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2492,6 +2583,7 @@ int main(int argc, char** argv) {
     test_plex_direct_sync_without_ytdlp();
     test_wheel_ordering();
     test_defragment_fmp4();
+    test_hardening_paths_logger_and_decoder();
     std::printf("ALL TESTS PASSED!\n");
     return 0;
 }
